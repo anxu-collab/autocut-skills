@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+configs/local.yaml
+configs/local.yml
+.env
+*.log

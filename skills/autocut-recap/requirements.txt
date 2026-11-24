@@ -1,0 +1,5 @@
+PyYAML>=6.0
+Pillow>=10.0
+numpy>=1.24
+soundfile>=0.12
+packaging>=23.0

@@ -1,0 +1,38 @@
+# Portable default configuration for autocut-recap standalone skill.
+# Machine-local overrides (ffmpeg/ffprobe, Fun-CosyVoice3 root & python) can be persisted
+# automatically via `python scripts/doctor.py ... --save-local` into `configs/local.yaml`
+# (which is excluded when packaging the skill zip).
+
+env:
+  ffmpeg: ffmpeg
+  ffprobe: ffprobe
+
+recap:
+  target_minutes: 12.0
+  # Default curated voice (verified in AutoCut v6 production: zero_shot, stable, zero instruction leakage).
+  default_voice: V027_男32_阴柔男配高闷快_配角_中性
+  default_preset: short_video_stable
+  # Local Fun-CosyVoice3 engine discovery (auto-probed if empty, or set via AUTOCUT_COSYVOICE_ROOT / local.yaml).
+  cosyvoice_root: ""
+  tts_python: ""
+  numba_cache_dir: ""
+  calibration_text: "顾客已经在门口等着了，后厨还有两箱货没有清点。她把今天接下来的订单排了个顺序，转身就去找人核对。"
+  narration_group_window_sec: 90.0
+  handoff_tolerance_sec: 0.001
+  audio_mix:
+    # Keep original BGM intact throughout; duck original vocals during narration instead of muting,
+    # and raise original vocals back to full volume whenever narration pauses.
+    mode: stem_duck
+    bgm_path: ""
+    bgm_music_gain: 0.22
+    source_bgm_gain: 0.85
+    source_vocal_duck_gain: 0.14
+    source_vocal_open_gain: 1.0
+    narration_gain: 1.55
+    duck_fade_sec: 0.20
+    target_lufs: -14.0
+    true_peak_db: -1.5
+
+gpu:
+  max_memory_mib: 6000
+  max_utilization_pct: 95

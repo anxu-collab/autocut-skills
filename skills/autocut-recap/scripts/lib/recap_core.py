@@ -1,0 +1,535 @@
+"""Core recap task management, source discovery, triple original-audio guard, and Agent brief builders."""
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import re
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+from uuid import uuid4
+
+from lib.runtime import (
+    SCRIPTS_DIR,
+    SKILL_ROOT,
+    VENDOR_RECAP_DIR,
+    atomic_write_json,
+    now_iso,
+    read_json,
+    require_gpu_ready,
+    run_isolated,
+    sanitize_title_dirname,
+)
+from lib.stem_mix import resolve_source_stems
+from lib.voice_catalog import DEFAULT_VOICE_ID, resolve_voice
+
+ADAPTER_PATH = SCRIPTS_DIR / "lib" / "stage_adapter.py"
+_FILM_RE = re.compile(r"story_(\d+)\.mp4", re.IGNORECASE)
+
+
+def source_identity(path: Path) -> Dict[str, Any]:
+    p = Path(path).resolve()
+    st = p.stat()
+    return {"path": str(p), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def discover_sources_from_manifest(
+    manifest_path: Path,
+    outputs_filter: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Read series title, cover, rendered videos, and timeline_maps from autocut-story's delivery_manifest.json."""
+    mpath = Path(manifest_path).expanduser().resolve()
+    doc = read_json(mpath)
+    if not doc or doc.get("schema") != "autocut_delivery_v1":
+        raise ValueError(f"无效的 delivery_manifest.json（期望 schema=autocut_delivery_v1）：{mpath}")
+    wanted = {str(x).strip().zfill(3) for x in outputs_filter if str(x).strip()} if outputs_filter else None
+    media: List[Path] = []
+    timeline_maps: Dict[str, str] = {}
+    source_stems: Dict[str, Dict[str, Optional[str]]] = {}
+    for row in doc.get("outputs") or []:
+        oid = str(row.get("output_id") or "").zfill(3)
+        if wanted is not None and oid not in wanted:
+            continue
+        vpath = Path((row.get("video") or {}).get("path") or "").resolve()
+        if not vpath.is_file():
+            raise FileNotFoundError(f"delivery_manifest 中的成片不存在：{vpath}")
+        files_meta = row.get("files") or {}
+        tmap_raw = files_meta.get("timeline_map_json")
+        if not tmap_raw or not Path(tmap_raw).is_file():
+            raise FileNotFoundError(f"成片 {oid} 缺少 timeline_map_json：{tmap_raw}")
+        media.append(vpath)
+        timeline_maps[str(vpath)] = str(Path(tmap_raw).resolve())
+        stems = resolve_source_stems(vpath, files_meta=files_meta, batch_work=str(doc.get("work_dir") or ""))
+        if stems.get("vocals") and stems.get("background"):
+            source_stems[str(vpath)] = stems
+    if not media:
+        raise ValueError("delivery_manifest.json 中没有匹配到可用的合成片")
+    series = doc.get("series") or {}
+    return {
+        "title": str(series.get("title") or "").strip(),
+        "cover_image": series.get("cover_image"),
+        "series_code": doc.get("series_code") or "",
+        "batch_work": str(doc.get("work_dir") or mpath.parent),
+        "manifest_path": str(mpath),
+        "media": media,
+        "timeline_maps": timeline_maps,
+        "source_stems": source_stems,
+    }
+
+
+def discover_sources_from_dir(
+    media_dir: Path,
+    batch_work: Optional[Path] = None,
+    start: Optional[int] = None,
+    end: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Fallback discovery from a directory of story_NNN.mp4 files (auto-detects delivery_manifest.json if present)."""
+    mdir = Path(media_dir).expanduser().resolve()
+    manifest_cand = mdir / "delivery_manifest.json"
+    if manifest_cand.is_file() and start is None and end is None:
+        return discover_sources_from_manifest(manifest_cand)
+
+    found: Dict[int, Path] = {}
+    for item in mdir.iterdir():
+        m = _FILM_RE.fullmatch(item.name)
+        if m and item.is_file():
+            num = int(m.group(1))
+            if num in found:
+                raise ValueError(f"合成片编号重复：{num}")
+            found[num] = item.resolve()
+    if not found:
+        raise ValueError(f"目录中没有找到 story_NNN.mp4：{mdir}")
+    ordered = dict(sorted(found.items()))
+    first = min(ordered) if start is None else int(start)
+    last = max(ordered) if end is None else int(end)
+    if first not in ordered or last not in ordered or first > last:
+        raise ValueError(f"起止编号无效：start={first}, end={last}, 可用={list(ordered)}")
+    media = [p for n, p in ordered.items() if first <= n <= last]
+
+    work_base = Path(batch_work).expanduser().resolve() if batch_work else mdir.parent
+    timeline_maps: Dict[str, str] = {}
+    for p in media:
+        num = int(_FILM_RE.fullmatch(p.name).group(1))
+        rel = f"output_{num:03d}/timeline/timeline_map.json"
+        for cand in (work_base / "main_new" / rel, work_base / rel, mdir / rel):
+            if cand.is_file():
+                timeline_maps[str(p)] = str(cand.resolve())
+                break
+    return {
+        "title": "",
+        "cover_image": None,
+        "series_code": "",
+        "batch_work": str(work_base),
+        "manifest_path": str(manifest_cand) if manifest_cand.is_file() else None,
+        "media": media,
+        "timeline_maps": timeline_maps,
+    }
+
+
+def make_task_dir(work_root: Path, title: str, fallback_stem: str = "recap") -> Path:
+    """Create a new title-aligned recap task directory: <work_root>/<新标题>-解说-<uid8>."""
+    safe = sanitize_title_dirname(title) or sanitize_title_dirname(fallback_stem) or "recap"
+    uid = uuid4().hex[:8]
+    task_dir = Path(work_root).expanduser().resolve() / f"{safe}-解说-{uid}"
+    task_dir.mkdir(parents=True, exist_ok=False)
+    return task_dir
+
+
+def create_task(
+    *,
+    work_root: Path,
+    sources_info: Dict[str, Any],
+    target_minutes: float,
+    voice: str,
+    cfg: Dict[str, Any],
+    title_override: str = "",
+) -> Path:
+    minutes = float(target_minutes)
+    if not math.isfinite(minutes) or minutes <= 0:
+        raise ValueError("目标时长必须大于 0 分钟")
+
+    title = title_override.strip() or str(sources_info.get("title") or "").strip()
+    fallback_stem = Path(sources_info["media"][0]).parent.name if sources_info.get("media") else "recap"
+    task_dir = make_task_dir(work_root, title, fallback_stem=fallback_stem)
+
+    cosy_root = Path(cfg["recap"]["cosyvoice_root"]) if cfg["recap"].get("cosyvoice_root") else None
+    voice_binding = resolve_voice(voice or cfg["recap"].get("default_voice", DEFAULT_VOICE_ID), cosy_root)
+
+    task_path = task_dir / "autocut_task.json"
+    payload = {
+        "schema": "autocut_recap_task_v1",
+        "created_at": now_iso(),
+        "title": title or sanitize_title_dirname(fallback_stem) or "短剧解说",
+        "series_code": sources_info.get("series_code") or "",
+        "manifest_path": sources_info.get("manifest_path"),
+        "cover_image": sources_info.get("cover_image"),
+        "batch_work": sources_info.get("batch_work") or "",
+        "sources": [source_identity(p) for p in sources_info["media"]],
+        "timeline_maps": dict(sources_info.get("timeline_maps") or {}),
+        "source_stems": dict(sources_info.get("source_stems") or {}),
+        "target_minutes": minutes,
+        "voice": voice_binding["voice_id"],
+        "voice_binding": voice_binding,
+        "ffmpeg": cfg["env"]["ffmpeg"],
+        "ffprobe": cfg["env"]["ffprobe"],
+        "cosyvoice_root": cfg["recap"].get("cosyvoice_root") or "",
+        "tts_python": cfg["recap"].get("tts_python") or "",
+        "numba_cache_dir": cfg["recap"].get("numba_cache_dir") or "",
+    }
+    atomic_write_json(task_path, payload)
+    return task_path
+
+
+def load_task(task_path: Path) -> Dict[str, Any]:
+    path = Path(task_path).expanduser().resolve()
+    data = read_json(path)
+    if not data:
+        raise FileNotFoundError(f"解说任务文件不存在：{path}")
+    for src in data.get("sources") or []:
+        p = Path(src["path"])
+        if not p.is_file() or source_identity(p) != src:
+            raise ValueError(f"解说素材已变更或缺失：{src['path']}")
+    return data
+
+
+def isolated_environment(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.upper().startswith(("MIMO_", "FISH_", "INDEX_TTS_"))
+    }
+    for key in ("TTS_PROVIDER", "VOICE_REF", "BGM_PATH", "SFX_DIR"):
+        env.pop(key, None)
+    env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    if extra:
+        env.update(extra)
+    return env
+
+
+def task_environment(task_path: Path, data: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+    tpath = Path(task_path).expanduser().resolve()
+    tdata = data or read_json(tpath) or {}
+    extra = {
+        "AUTOCUT_RECAP_TASK": str(tpath),
+        "AUTOCUT_RECAP_STAGE_ADAPTER": str(ADAPTER_PATH),
+        "AUTOCUT_RECAP_SKILL_ROOT": str(SKILL_ROOT),
+        "TTS_PROVIDER": "index-tts",
+        "ZONE_DUCKING_VOLUME": "0",
+        "SPEECH_DUCKING_VOLUME": "0",
+        "NARRATION_SPEED": "1",
+        "STUDIO_VOCAL_POLISH": "0",
+        "DUCKING_NARR_WEIGHT": "1",
+        "ALLOW_PARTIAL_TTS": "0",
+    }
+    if tdata.get("cosyvoice_root"):
+        extra["AUTOCUT_COSYVOICE_ROOT"] = str(tdata["cosyvoice_root"])
+    if tdata.get("tts_python"):
+        extra["AUTOCUT_RECAP_TTS_PYTHON"] = str(tdata["tts_python"])
+    if tdata.get("numba_cache_dir"):
+        extra["AUTOCUT_RECAP_NUMBA_CACHE"] = str(tdata["numba_cache_dir"])
+    return isolated_environment(extra)
+
+
+def skill_command(*args: Any) -> List[str]:
+    return [sys.executable, str(VENDOR_RECAP_DIR / "scripts" / "recap.py"), *(str(a) for a in args)]
+
+
+def run_upstream_skill(
+    task_path: Path,
+    *,
+    output_dir: Optional[Path] = None,
+    timeout: Optional[float] = None,
+) -> None:
+    tpath = Path(task_path).expanduser().resolve()
+    data = load_task(tpath)
+    work = tpath.parent
+    args = skill_command(
+        *(src["path"] for src in data["sources"]),
+        "--work-dir", work,
+        "--edit-mode", "cut",
+        "--audio-mode", "narration",
+        "--target-duration", f"{float(data['target_minutes']) * 60:g}",
+        "--tts-provider", "index-tts",
+        "--require-final-qc",
+    )
+    if output_dir is not None:
+        args += ["--output-dir", str(Path(output_dir).resolve())]
+    run_isolated(args, cwd=SKILL_ROOT, env=task_environment(tpath, data), timeout=timeout, check=True)
+
+
+def calibrate_voice(task_path: Path, cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Measure real speaking rate (characters_per_second) using local Fun-CosyVoice3 inside an isolated subprocess."""
+    tpath = Path(task_path).expanduser().resolve()
+    data = load_task(tpath)
+    sample_dir = tpath.parent / "voice_sample"
+    sample_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = sample_dir / "measurement.json"
+
+    vb = data.get("voice_binding") or {}
+    text = str((cfg.get("recap") or {}).get("calibration_text") or (
+        "顾客已经在门口等着了，后厨还有两箱货没有清点。她把今天接下来的订单排了个顺序，转身就去找人核对。"
+    ))
+    fingerprint = hashlib.sha256(
+        f"{data.get('voice')}|{vb.get('reference_sha256')}|{vb.get('preset')}|{text}".encode("utf-8")
+    ).hexdigest()[:16]
+
+    cached = read_json(meta_path)
+    if cached and cached.get("fingerprint") == fingerprint and Path(cached.get("wav") or "").is_file():
+        return cached
+
+    require_gpu_ready(cfg)
+    tts_python = str(data.get("tts_python") or cfg["recap"].get("tts_python") or "").strip()
+    if not tts_python or not Path(tts_python).is_file():
+        raise RuntimeError(
+            f"未找到 Fun-CosyVoice3 Python 环境：{tts_python!r}。请先运行 scripts/doctor.py 配置本地 TTS 环境。"
+        )
+
+    script_path = sample_dir / "narration.json"
+    atomic_write_json(script_path, [{"start": 0, "end": 30, "narration": text, "overlaps_speech": False}])
+    env = task_environment(tpath, data)
+    env["PYTHONNOUSERSITE"] = "1"
+    run_isolated(
+        [
+            tts_python,
+            str(ADAPTER_PATH),
+            "voiceover.py",
+            "--work-dir", str(sample_dir),
+            "--narration", str(script_path),
+            "--tts-provider", "index-tts",
+        ],
+        cwd=SKILL_ROOT,
+        env=env,
+        check=True,
+    )
+    wav = sample_dir / "tts_segments" / "narr_000.wav"
+    if not wav.is_file():
+        raise RuntimeError(f"音色校准未生成音频文件：{wav}")
+    ffprobe = str(data.get("ffprobe") or cfg["env"]["ffprobe"] or "ffprobe")
+    duration = float(
+        subprocess.check_output(
+            [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(wav)],
+            text=True,
+        ).strip()
+    )
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError(f"音色样本时长无效：{duration}")
+    char_count = len(re.findall(r"[\u4e00-\u9fff]", text))
+    info = {
+        "schema": "autocut_voice_calibration_v1",
+        "fingerprint": fingerprint,
+        "voice_id": data.get("voice"),
+        "preset": vb.get("preset", "short_video_stable"),
+        "reference_sha256": vb.get("reference_sha256"),
+        "wav": str(wav.resolve()),
+        "seconds": round(duration, 4),
+        "char_count": char_count,
+        "characters_per_second": round(char_count / duration, 4),
+        "measured_at": now_iso(),
+    }
+    atomic_write_json(meta_path, info)
+    return info
+
+
+# ---------------------------------------------------------------------------
+# Triple Original-Audio Handoff Guard & Plan Validation
+# ---------------------------------------------------------------------------
+
+def protected_audio(plan: Dict[str, Any]) -> List[Dict[str, Any]]:
+    checked = plan.get("qc", {}).get("required_evidence", {})
+    return [
+        span
+        for node in checked.get("nodes", [])
+        if node.get("track") == "audio"
+        for span in node.get("occurrences", [])
+    ]
+
+
+def original_gain(work_dir: Path) -> str:
+    """FFmpeg volume expression that ONLY admits protected source dialogue windows."""
+    plan = read_json(Path(work_dir) / "clip_plan_validated.json")
+    if not plan:
+        raise FileNotFoundError(f"缺少 clip_plan_validated.json：{work_dir}")
+    spans = []
+    for seg in protected_audio(plan):
+        start, end = float(seg["start"]), float(seg["end"])
+        if not (math.isfinite(end) and 0 <= start < end):
+            raise ValueError(f"必保原声时间窗不合法：{seg}")
+        spans.append(f"gte(t,{start:.6f})*lt(t,{end:.6f})")
+    return f"if(gt({'+'.join(spans)},0),1,0)" if spans else "0"
+
+
+def validate_original_handoffs(
+    narration: Sequence[Dict[str, Any]],
+    original: Sequence[Dict[str, Any]],
+    tolerance_sec: float = 0.001,
+) -> None:
+    for idx, seg in enumerate(narration, 1):
+        start, end = float(seg["start"]), float(seg["end"])
+        if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end):
+            raise ValueError(f"第 {idx} 段旁白时间窗不合法：start={start}, end={end}")
+        for span in original:
+            if start < float(span["end"]) - tolerance_sec and end > float(span["start"]) + tolerance_sec:
+                raise ValueError(
+                    f"第 {idx} 段旁白 [{start:.3f}, {end:.3f}] 盖住标记为必保的原声 "
+                    f"[{float(span['start']):.3f}, {float(span['end']):.3f}]"
+                )
+
+
+def validate_clip_plan(work_dir: Path) -> Dict[str, Any]:
+    """Enforce clip_plan.json structural contract before upstream cut.py runs."""
+    work = Path(work_dir)
+    manifest = read_json(work / "multi_source_manifest.json")
+    if not manifest:
+        raise FileNotFoundError(f"缺少 multi_source_manifest.json：{work}")
+    valid_source_ids = {item["source_id"] for item in manifest.get("sources") or []}
+
+    clip_plan = read_json(work / "clip_plan.json")
+    if not isinstance(clip_plan, dict):
+        raise ValueError(f"缺少或无效的 clip_plan.json：{work / 'clip_plan.json'}")
+    clips = clip_plan.get("clips")
+    if not isinstance(clips, list) or not clips:
+        raise ValueError("clip_plan.json 必须包含非空的 clips 数组")
+    for idx, clip in enumerate(clips, 1):
+        sid = clip.get("source_id")
+        if sid not in valid_source_ids:
+            raise ValueError(f"第 {idx} 个片段 source_id={sid!r} 不在有效片源集合 {sorted(valid_source_ids)} 中")
+        start, end = float(clip["start"]), float(clip["end"])
+        if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end):
+            raise ValueError(f"第 {idx} 个片段入出点不合法：{clip}")
+
+    req = clip_plan.get("required_evidence") or {}
+    nodes = req.get("nodes")
+    if not isinstance(nodes, list) or not nodes:
+        raise ValueError("clip_plan.json 的 required_evidence.nodes 不能为空，必须标记必保原声对白节点")
+    audio_nodes = [n for n in nodes if n.get("track") == "audio"]
+    if not audio_nodes:
+        raise ValueError("clip_plan.json 的 required_evidence.nodes 至少需要一条 track='audio' 的必保原声节点")
+    for idx, node in enumerate(audio_nodes, 1):
+        sid = node.get("source_id")
+        if sid not in valid_source_ids:
+            raise ValueError(f"第 {idx} 条必保原声节点 source_id={sid!r} 无效")
+        start, end = float(node["start"]), float(node["end"])
+        if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end):
+            raise ValueError(f"第 {idx} 条必保原声节点起止时间无效：{node}")
+    return clip_plan
+
+
+# ---------------------------------------------------------------------------
+# Host Agent Brief Builders (Zero External LLM Key)
+# ---------------------------------------------------------------------------
+
+def build_clip_brief(work_dir: Path) -> Path:
+    """Assemble compact per-source dialogue cues + safe quiet windows for Agent Takeover 1."""
+    work = Path(work_dir).resolve()
+    task = read_json(work / "autocut_task.json") or {}
+    manifest = read_json(work / "multi_source_manifest.json")
+    if not manifest:
+        raise FileNotFoundError(f"缺少 multi_source_manifest.json：{work}")
+    voice_sample = read_json(work / "voice_sample" / "measurement.json") or {}
+
+    sources_brief = []
+    for src in manifest.get("sources") or []:
+        folder = work / src["source_work_dir"]
+        cues = read_json(folder / "asr_result.json") or []
+        silence = read_json(folder / "silence_periods.json") or []
+        anchors = read_json(folder / "speech_boundary_anchors.json") or {}
+        sources_brief.append({
+            "source_id": src["source_id"],
+            "source_path": src["source_path"],
+            "cue_count": len(cues),
+            "cues": cues,
+            "safe_quiet_windows": [
+                [row["start"], row["end"]] for row in silence if row.get("has_speech") is False
+            ],
+            "sentence_ends": [
+                row["time"]
+                for row in anchors.get("sentence_anchors", [])
+                if row.get("boundary_use") in {"verified", "unverified"}
+            ],
+        })
+
+    target_sec = float(task.get("target_minutes", 12.0)) * 60.0
+    brief = {
+        "schema": "autocut_recap_clip_brief_v1",
+        "title": task.get("title", ""),
+        "task_dir": str(work),
+        "target_duration_sec": round(target_sec, 2),
+        "per_source_target_sec": round(target_sec / max(1, len(sources_brief)), 2),
+        "voice": {
+            "voice_id": task.get("voice"),
+            "characters_per_second": voice_sample.get("characters_per_second"),
+        },
+        "expected_outputs": {
+            "recap_story_plan_json": str(work / "recap_story_plan.json"),
+            "visual_audio_board_json": str(work / "visual_audio_board.json"),
+            "clip_plan_json": str(work / "clip_plan.json"),
+        },
+        "sources": sources_brief,
+    }
+    brief_path = work / "agent_brief_clips.json"
+    atomic_write_json(brief_path, brief)
+    return brief_path
+
+
+def build_narration_brief(work_dir: Path, group_window_sec: float = 90.0) -> Path:
+    """Assemble post-cut timeline, protected original audio windows, and voice rate for Agent Takeover 2."""
+    work = Path(work_dir).resolve()
+    task = read_json(work / "autocut_task.json") or {}
+    plan = read_json(work / "clip_plan_validated.json")
+    manifest = read_json(work / "multi_source_manifest.json")
+    if not plan or not manifest:
+        raise FileNotFoundError(f"缺少 clip_plan_validated.json 或 multi_source_manifest.json：{work}")
+
+    cues_by_source = {
+        item["source_id"]: read_json(work / item["source_work_dir"] / "asr_result.json") or []
+        for item in manifest.get("sources") or []
+    }
+    anchors = read_json(work / "speech_boundary_anchors_output.json") or {}
+    voice_sample = read_json(work / "voice_sample" / "measurement.json") or {}
+    original = protected_audio(plan)
+
+    groups_map = defaultdict(list)
+    for clip in plan.get("clips") or []:
+        s0, s1 = float(clip["source_start"]), float(clip["source_end"])
+        bucket = int(float(clip["output_start"]) // max(1.0, group_window_sec))
+        groups_map[bucket].append({
+            **clip,
+            "cues": [row for row in cues_by_source.get(clip["source_id"], []) if row["start"] < s1 and row["end"] > s0],
+        })
+
+    groups = []
+    for bucket in sorted(groups_map):
+        clips_in_group = groups_map[bucket]
+        begin = float(clips_in_group[0]["output_start"])
+        end = float(clips_in_group[-1]["output_end"])
+        local_audio = [span for span in original if float(span["start"]) < end and float(span["end"]) > begin]
+        safe_windows = {
+            key: [row for row in anchors.get(key, []) if begin <= row.get("time", row.get("start", -1)) <= end]
+            for key in ("sentence_anchors", "speech_spans", "quiet_windows")
+        }
+        groups.append({
+            "group_index": bucket,
+            "output_start": begin,
+            "output_end": end,
+            "clips": clips_in_group,
+            "protected_audio": local_audio,
+            "safe_audio": safe_windows,
+        })
+
+    brief = {
+        "schema": "autocut_recap_narration_brief_v1",
+        "title": task.get("title", ""),
+        "task_dir": str(work),
+        "total_duration_sec": float(plan.get("total_duration") or 0),
+        "voice_characters_per_second": voice_sample.get("characters_per_second"),
+        "story": read_json(work / "recap_story_plan.json") or {},
+        "board": read_json(work / "visual_audio_board.json") or {},
+        "all_protected_audio": original,
+        "groups": groups,
+        "expected_output": str(work / "narration.json"),
+    }
+    brief_path = work / "agent_brief_narration.json"
+    atomic_write_json(brief_path, brief)
+    return brief_path

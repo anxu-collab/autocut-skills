@@ -1,0 +1,55 @@
+schema: autocut_recap_voices_v1
+default_voice_id: V027_男32_阴柔男配高闷快_配角_中性
+default_preset: short_video_stable
+preset_policy: Always use zero_shot (short_video_stable, speed=1.0, sentence_gap_ms=160).
+  Never use instruct2/product_explain on >20s narration to prevent emotion-instruction
+  leakage.
+voices:
+  V027_男32_阴柔男配高闷快_配角_中性:
+    display_name: 默认男声解说（AutoCut 实测定稿）
+    gender: male
+    recommended_default: true
+    note: 《红英卤味摊》v6 实测定稿男声，清晰稳定、节奏利落，默认首选
+    reference_audio: voices/V027_男32_阴柔男配高闷快_配角_中性.wav
+    reference_sha256: 55927a8d53b6f3cd42694f69670601f5381f8697dc254671aa3f809dca187214
+    reference_text: “你终于来了。”他抬眼看我，语气平静得有些反常，“我还以为，你会一直躲着我。” 我握紧手里的信，勉强笑了一下：“我没有躲。我只是……还没想好该怎么面对你。”
+      他沉默了几秒，忽然低声笑了：“是吗？那就别想了。” 窗外的雨声越来越急，他的声音却清晰得让人发冷：“从今天起，你哪儿也去不了。”
+    language: zh
+    default_preset: short_video_stable
+    mode: zero_shot
+  V047_女32_低沉旁白低亮慢_辅助_中性:
+    display_name: 低沉女声旁白
+    gender: female
+    recommended_default: false
+    note: 标准短剧低沉女声旁白，适合悬疑/情感/反转剧解说
+    reference_audio: voices/V047_女32_低沉旁白低亮慢_辅助_中性.wav
+    reference_sha256: 58a8ccf3801eb7af0aab5aa8cafa0caf2317404193d2513a4dd8f9dce9b82c7d
+    reference_text: “你终于来了。”他抬眼看我，语气平静得有些反常，“我还以为，你会一直躲着我。” 我握紧手里的信，勉强笑了一下：“我没有躲。我只是……还没想好该怎么面对你。”
+      他沉默了几秒，忽然低声笑了：“是吗？那就别想了。” 窗外的雨声越来越急，他的声音却清晰得让人发冷：“从今天起，你哪儿也去不了。”
+    language: zh
+    default_preset: short_video_stable
+    mode: zero_shot
+  V050_女32_少女旁白高中慢_辅助_中性:
+    display_name: 少女感女声旁白
+    gender: female
+    recommended_default: false
+    note: 标准短剧清亮少女旁白，适合轻快/都市/甜宠剧解说
+    reference_audio: voices/V050_女32_少女旁白高中慢_辅助_中性.wav
+    reference_sha256: 063bc874091a40529aebecf5d717f5ccc02e995e4af9eb15b7926012dbb70562
+    reference_text: “你终于来了。”他抬眼看我，语气平静得有些反常，“我还以为，你会一直躲着我。” 我握紧手里的信，勉强笑了一下：“我没有躲。我只是……还没想好该怎么面对你。”
+      他沉默了几秒，忽然低声笑了：“是吗？那就别想了。” 窗外的雨声越来越急，他的声音却清晰得让人发冷：“从今天起，你哪儿也去不了。”
+    language: zh
+    default_preset: short_video_stable
+    mode: zero_shot
+  V051_女32_知性旁白中闷中_辅助_中性:
+    display_name: 知性女声旁白
+    gender: female
+    recommended_default: false
+    note: 标准短剧知性女声旁白，稳重耐听，适合家庭/职场/成长剧解说
+    reference_audio: voices/V051_女32_知性旁白中闷中_辅助_中性.wav
+    reference_sha256: fdca09f3c63c290d66653d78c935da4a075a85da3573c22f439c971fb26c0adf
+    reference_text: “你终于来了。”他抬眼看我，语气平静得有些反常，“我还以为，你会一直躲着我。” 我握紧手里的信，勉强笑了一下：“我没有躲。我只是……还没想好该怎么面对你。”
+      他沉默了几秒，忽然低声笑了：“是吗？那就别想了。” 窗外的雨声越来越急，他的声音却清晰得让人发冷：“从今天起，你哪儿也去不了。”
+    language: zh
+    default_preset: short_video_stable
+    mode: zero_shot

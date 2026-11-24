@@ -1,0 +1,168 @@
+#!/usr/bin/env python
+"""Step 3: Validate narration handoffs, synthesize Fun-CosyVoice3 voiceover, assemble final recap MP4 + 8-track Shotcut MLT."""
+from __future__ import annotations
+
+import argparse
+import shutil
+import sys
+from pathlib import Path
+from uuid import uuid4
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from lib.recap_core import (
+    load_task,
+    protected_audio,
+    run_upstream_skill,
+    validate_original_handoffs,
+)
+from lib.runtime import (
+    atomic_write_json,
+    load_config,
+    now_iso,
+    print_json_result,
+    read_json,
+    require_gpu_ready,
+    sanitize_title_dirname,
+    sha256,
+)
+from lib.shotcut_recap import export_shotcut
+from lib.stem_mix import remix_with_intact_bgm_and_ducked_vocals
+
+
+def _find_rendered_mp4(raw_out_dir: Path) -> Path:
+    mp4s = sorted(raw_out_dir.glob("*.mp4"), key=lambda p: p.stat().st_size, reverse=True)
+    if not mp4s:
+        raise FileNotFoundError(f"上游 assemble 未在 {raw_out_dir} 生成成片 MP4")
+    return mp4s[0]
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Step 3: Validate narration.json, run Fun-CosyVoice3 TTS + assemble + 8-track Shotcut MLT export."
+    )
+    parser.add_argument("--task", required=True, help="Path to autocut_task.json")
+    parser.add_argument("--delivery-dir", default="", help="Optional final delivery directory (defaults to title-aligned delivery/)")
+    parser.add_argument("--skip-shotcut", action="store_true", help="Skip 8-track Shotcut .mlt export")
+    parser.add_argument("--bgm", default="", help="Optional external instrumental BGM file (.mp3/.wav/.flac) looped smoothly underneath")
+    parser.add_argument("--remix-only", action="store_true", help="Reuse existing narration.wav & output.mp4 to remix audio only")
+    parser.add_argument("--config", default=None)
+    args = parser.parse_args(argv)
+
+    cfg = load_config(args.config)
+    task_path = Path(args.task).expanduser().resolve()
+    data = load_task(task_path)
+    work_dir = task_path.parent
+
+    narration_path = work_dir / "narration.json"
+    if not narration_path.is_file():
+        raise FileNotFoundError(f"缺少 narration.json：{narration_path}。请先完成 Agent Takeover 2。")
+    plan_validated = read_json(work_dir / "clip_plan_validated.json")
+    if not plan_validated:
+        raise FileNotFoundError(f"缺少 clip_plan_validated.json：{work_dir}。请先运行 step2_cut.py。")
+
+    narration = read_json(narration_path)
+    if not isinstance(narration, list) or not narration:
+        raise ValueError("narration.json 必须是非空数组")
+    tol = float((cfg.get("recap") or {}).get("handoff_tolerance_sec", 0.001))
+    validate_original_handoffs(narration, protected_audio(plan_validated), tolerance_sec=tol)
+
+    safe_title = sanitize_title_dirname(data.get("title") or "") or "recap"
+    if args.remix_only and (work_dir / "output.mp4").is_file() and (work_dir / "narration.wav").is_file():
+        raw_mp4 = work_dir / "output.mp4"
+    else:
+        require_gpu_ready(cfg)
+        raw_out_dir = work_dir / "_upstream_delivery" / uuid4().hex[:8]
+        raw_out_dir.mkdir(parents=True, exist_ok=True)
+        run_upstream_skill(task_path, output_dir=raw_out_dir)
+        raw_mp4 = _find_rendered_mp4(raw_out_dir)
+
+    delivery_dir = (
+        Path(args.delivery_dir).expanduser().resolve()
+        if args.delivery_dir
+        else (work_dir / "delivery" / f"{safe_title}-解说")
+    )
+    delivery_dir.mkdir(parents=True, exist_ok=True)
+
+    final_mp4 = delivery_dir / f"{safe_title}-解说.mp4"
+    mix_mode = str(((cfg.get("recap") or {}).get("audio_mix") or {}).get("mode") or "stem_duck")
+    mix_info = None
+    if mix_mode == "stem_duck":
+        mix_info = remix_with_intact_bgm_and_ducked_vocals(
+            work_dir=work_dir,
+            input_video=raw_mp4,
+            output_video=final_mp4,
+            task_data=data,
+            cfg=cfg,
+            bgm_path=Path(args.bgm).expanduser().resolve() if args.bgm else None,
+        )
+    else:
+        shutil.copy2(raw_mp4, final_mp4)
+
+    shotcut_mlt = None
+    if not args.skip_shotcut:
+        shotcut_mlt = export_shotcut(work_dir, title=data.get("title") or "")
+
+    cover_dst = None
+    if data.get("cover_image") and Path(data["cover_image"]).is_file():
+        src_cov = Path(data["cover_image"])
+        cover_dst = delivery_dir / src_cov.name
+        if src_cov.resolve() != cover_dst.resolve():
+            shutil.copy2(src_cov, cover_dst)
+
+    final_qc = read_json(work_dir / "final_qc.json") or {}
+    voice_binding = read_json(work_dir / "autocut_voice.json") or data.get("voice_binding") or {}
+    timeline_doc = read_json(work_dir / "timeline.json") or {}
+
+    manifest = {
+        "schema": "autocut_recap_delivery_v1",
+        "created_at": now_iso(),
+        "title": data.get("title") or safe_title,
+        "series_code": data.get("series_code") or "",
+        "task_dir": str(work_dir),
+        "delivery_dir": str(delivery_dir),
+        "source_manifest": data.get("manifest_path"),
+        "cover_image": str(cover_dst.resolve()) if cover_dst else None,
+        "voice": voice_binding,
+        "audio_mix": mix_info,
+        "video": {
+            "path": str(final_mp4.resolve()),
+            "sha256": sha256(final_mp4),
+            "size_bytes": final_mp4.stat().st_size,
+            "duration_sec": float(timeline_doc.get("duration") or 0),
+            "canvas": timeline_doc.get("canvas"),
+        },
+        "files": {
+            "task_json": str(task_path),
+            "recap_story_plan_json": str((work_dir / "recap_story_plan.json").resolve()) if (work_dir / "recap_story_plan.json").is_file() else None,
+            "visual_audio_board_json": str((work_dir / "visual_audio_board.json").resolve()) if (work_dir / "visual_audio_board.json").is_file() else None,
+            "clip_plan_validated_json": str((work_dir / "clip_plan_validated.json").resolve()),
+            "narration_json": str(narration_path.resolve()),
+            "timeline_json": str((work_dir / "timeline.json").resolve()) if (work_dir / "timeline.json").is_file() else None,
+            "final_qc_json": str((work_dir / "final_qc.json").resolve()) if (work_dir / "final_qc.json").is_file() else None,
+            "audible_source_evidence_json": str((work_dir / "autocut_audible_source_evidence.json").resolve()) if (work_dir / "autocut_audible_source_evidence.json").is_file() else None,
+            "shotcut_mlt": str(shotcut_mlt.resolve()) if shotcut_mlt else None,
+        },
+        "final_qc": final_qc,
+    }
+    manifest_path = delivery_dir / "recap_delivery_manifest.json"
+    atomic_write_json(manifest_path, manifest)
+
+    print_json_result({
+        "status": "ok",
+        "step": "step3_render",
+        "title": manifest["title"],
+        "delivery_dir": str(delivery_dir),
+        "recap_delivery_manifest_path": str(manifest_path.resolve()),
+        "video_path": manifest["video"]["path"],
+        "duration_sec": manifest["video"]["duration_sec"],
+        "shotcut_mlt": manifest["files"]["shotcut_mlt"],
+        "voice_id": voice_binding.get("voice_id"),
+    })
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
