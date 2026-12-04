@@ -3,3 +3,4 @@ Pillow>=10.0
 numpy>=1.24
 soundfile>=0.12
 packaging>=23.0
+opencv-python-headless>=4.8

@@ -190,8 +190,14 @@ def _geometry_from_stream(stream, format_start=0.0):
     display_height = float(coded_height)
     if parsed_sar:
         sar = parsed_sar
-        display_width = float(coded_width) * sar
-        aspect_source = "sample_aspect_ratio"
+        if coded_width == 1080 and coded_height == 1920 and abs(sar - 1.0) < 0.002:
+            # Normalize near-square SAR (e.g. 980:981) on 1080x1920 cuts so display_width stays 1080 instead of 1079.
+            sar = 1.0
+            display_width = float(coded_width)
+            aspect_source = "near_square_sar_normalized"
+        else:
+            display_width = float(coded_width) * sar
+            aspect_source = "sample_aspect_ratio"
     elif dar:
         sar = 1.0
         display_width = display_height * dar

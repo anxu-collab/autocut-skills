@@ -1,0 +1,337 @@
+"""Behavioral contracts for the opt-in animated-drama recap extension."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+
+def test_manju_task_persists_mode_without_changing_default(tmp_path):
+    from lib.recap_core import create_task, load_task
+    from lib.runtime import load_config
+
+    src = tmp_path / "story_001.mp4"
+    src.write_bytes(b"source")
+    info = {"title": "漫剧测试", "media": [src], "timeline_maps": {}}
+    cfg = load_config()
+    normal = create_task(work_root=tmp_path, sources_info=info, target_minutes=1, voice="V027", cfg=cfg)
+    manju = create_task(work_root=tmp_path, sources_info=info, target_minutes=1, voice="V027", cfg=cfg, genre="manju")
+    assert load_task(normal)["genre"] == "short_drama"
+    assert load_task(manju)["genre"] == "manju"
+
+
+def test_manju_plan_requires_creative_outputs(tmp_path):
+    from lib.manju import validate_manju_plan
+
+    with pytest.raises(ValueError, match="recap_story_plan.json"):
+        validate_manju_plan(tmp_path)
+    (tmp_path / "recap_story_plan.json").write_text(json.dumps({"pov": "第三人称", "hook": "她认出失散的哥哥，却先听见他要抓自己", "spine": "兄妹误会后和解", "chapters": ["误会", "和解"]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="visual_audio_board.json"):
+        validate_manju_plan(tmp_path)
+    (tmp_path / "visual_audio_board.json").write_text(json.dumps({"clips": [{"source_id": "S01", "reason": "兄妹争执", "character_emotion": "惊讶", "emotion_evidence": "她后退并停住"}]}), encoding="utf-8")
+    validate_manju_plan(tmp_path)
+
+
+def test_optional_story_index_checks_evidence_and_character_aliases(tmp_path):
+    from lib.manju import validate_story_index
+    from lib.runtime import atomic_write_json
+
+    atomic_write_json(tmp_path / "multi_source_manifest.json", {"sources": [{"source_id": "S01"}, {"source_id": "S02"}]})
+    index = {
+        "schema": "autocut_recap_story_index_v1",
+        "characters": [{"name": "阿月", "aliases": ["小月"], "evidence": [{"source_id": "S01", "start": 1, "end": 3}]}],
+        "beats": [{"source_id": "S02", "start": 4, "end": 8, "summary": "兄妹重逢", "kind": "reversal"}],
+    }
+    atomic_write_json(tmp_path / "story_index.json", index)
+    assert validate_story_index(tmp_path)["beats"][0]["source_id"] == "S02"
+    index["beats"][0]["source_id"] = "S03"
+    atomic_write_json(tmp_path / "story_index.json", index)
+    with pytest.raises(ValueError, match="S03"):
+        validate_story_index(tmp_path)
+    index["beats"][0]["source_id"] = "S02"
+    index["characters"].append({"name": "小月", "aliases": [], "evidence": [{"source_id": "S02", "start": 4, "end": 8}]})
+    atomic_write_json(tmp_path / "story_index.json", index)
+    with pytest.raises(ValueError, match="称呼"):
+        validate_story_index(tmp_path)
+
+
+def test_optional_editorial_review_stays_pending_until_checked(tmp_path):
+    from lib.manju import prepare_editorial_review, validate_editorial_review
+
+    path = prepare_editorial_review(tmp_path, video_path=tmp_path / "final.mp4")
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert doc["status"] == "pending"
+    with pytest.raises(ValueError, match="未完成"):
+        validate_editorial_review(path)
+    for check in doc["checks"]:
+        check["result"] = "pass"
+        check["note"] = "已复看"
+    path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    assert validate_editorial_review(path)["status"] == "pass"
+
+
+def test_optional_jianying_export_produces_editable_draft_files(tmp_path):
+    from lib.optional_exports import export_jianying
+    from lib.runtime import atomic_write_json
+
+    timeline = tmp_path / "timeline.json"
+    atomic_write_json(timeline, {
+        "schema_version": 2,
+        "canvas": {"width": 1080, "height": 1920, "fps": 25},
+        "duration": 1.0,
+        "tracks": [{"kind": "text", "name": "旁白字幕", "segments": [
+            {"timeline_start": 0.0, "timeline_end": 1.0, "text": "反转来了"}
+        ]}],
+    })
+    draft = export_jianying(timeline, tmp_path / "delivery", name="漫剧草稿")
+    for filename in ("draft_content.json", "draft_info.json", "draft_meta_info.json"):
+        assert (draft / filename).is_file()
+    content = json.loads((draft / "draft_content.json").read_text(encoding="utf-8"))
+    assert content["name"] == "漫剧草稿"
+
+
+def test_optional_jianying_export_rejects_invalid_timeline(tmp_path):
+    from lib.optional_exports import export_jianying
+
+    timeline = tmp_path / "timeline.json"
+    timeline.write_text("{}", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="剪映"):
+        export_jianying(timeline, tmp_path / "delivery", name="坏草稿")
+
+
+def test_editorial_review_is_bound_to_final_video_and_can_close_manifest(tmp_path):
+    from editorial_review import check_review
+    from lib.manju import prepare_editorial_review
+    from lib.runtime import atomic_write_json, read_json, sha256
+
+    video = tmp_path / "final.mp4"
+    video.write_bytes(b"first-render")
+    review = prepare_editorial_review(tmp_path, video_path=video, video_sha256=sha256(video))
+    doc = read_json(review)
+    for check in doc["checks"]:
+        check.update(result="pass", note="已按成片复看")
+    atomic_write_json(review, doc)
+    manifest_path = tmp_path / "recap_delivery_manifest.json"
+    atomic_write_json(manifest_path, {
+        "video": {"path": str(video), "sha256": sha256(video)},
+        "files": {"editorial_review_json": str(review)},
+        "editorial_review_status": "pending",
+    })
+    assert check_review(manifest_path)["editorial_review_status"] == "pass"
+    video.write_bytes(b"second-render")
+    with pytest.raises(ValueError, match="已变更"):
+        check_review(manifest_path)
+
+
+def test_rerender_creates_a_new_review_without_overwriting_old_notes(tmp_path):
+    from lib.manju import prepare_editorial_review
+
+    video = tmp_path / "final.mp4"
+    first = prepare_editorial_review(tmp_path, video_path=video, video_sha256="a" * 64)
+    first.write_text('{"reviewer_note":"keep"}', encoding="utf-8")
+    second = prepare_editorial_review(tmp_path, video_path=video, video_sha256="b" * 64)
+    assert second != first
+    assert "keep" in first.read_text(encoding="utf-8")
+
+
+def test_manju_narration_requires_supported_short_emotional_takes():
+    from lib.manju import validate_manju_narration
+
+    line = {"start": 0.0, "end": 8.0, "narration": "她刚想开口，哥哥先把门关上。", "overlaps_speech": False}
+    with pytest.raises(ValueError, match="emotion"):
+        validate_manju_narration([line], available_emotions={"sudden_notice"})
+    assert validate_manju_narration([{**line, "emotion": "sudden_notice"}], available_emotions={"sudden_notice"}) == 1
+    with pytest.raises(ValueError, match="不支持"):
+        validate_manju_narration([{**line, "emotion": "made_up"}], available_emotions={"sudden_notice"})
+    with pytest.raises(ValueError, match="过长"):
+        validate_manju_narration([{**line, "end": 21.0, "emotion": "sudden_notice"}], available_emotions={"sudden_notice"})
+    with pytest.raises(ValueError, match="舞台指令"):
+        validate_manju_narration([{**line, "narration": "（震惊）她关上门。", "emotion": "sudden_notice"}], available_emotions={"sudden_notice"})
+
+
+def test_local_emotion_bridge_routes_emotion_and_separates_cache():
+    from types import SimpleNamespace
+    from lib.emotion_bridge import install_local_emotion_bridge
+
+    received = []
+    stage = SimpleNamespace()
+    stage.index_provider = SimpleNamespace(default_controls=lambda seg: ("+0%", "+0Hz"))
+    stage._provider_prosody_request = lambda engine, rate, pitch, emotion: {}
+
+    def run(engine, text, output, **kwargs):
+        received.append(active_emotion())
+        return "ok"
+
+    stage._run_tts_engine = run
+    active_emotion = install_local_emotion_bridge(stage, emotion_config_sha256="abc123")
+    assert stage.index_provider.default_controls({"emotion": "amused_tease"}) == ("+0%", "+0Hz")
+    assert stage._provider_prosody_request("index-tts", "+0%", "+0Hz", "amused_tease") != stage._provider_prosody_request("index-tts", "+0%", "+0Hz", "sudden_notice")
+    assert stage._run_tts_engine("index-tts", "一段话", "a.wav", emotion="amused_tease") == "ok"
+    assert received == ["amused_tease"]
+    assert active_emotion() is None
+
+
+def test_tts_task_environment_ignores_broken_user_site_packages(tmp_path):
+    from lib.recap_core import task_environment
+
+    env = task_environment(tmp_path / "autocut_task.json", data={})
+    assert env["PYTHONNOUSERSITE"] == "1"
+
+
+def test_manju_render_requires_every_authored_emotion_in_tts_output(tmp_path):
+    from lib.manju import validate_manju_tts_output
+    from lib.runtime import atomic_write_json, sha256
+
+    audio = tmp_path / "narr_000.wav"
+    audio.write_bytes(b"RIFF-test")
+    script = [{"start": 0, "end": 8, "narration": "她回来了。", "emotion": "sudden_notice"}]
+    atomic_write_json(tmp_path / "narration.json", script)
+    meta = {"segments": [{"index": 0, "emotion": "sudden_notice", "audio_path": str(audio), "audio_duration": 2.0}], "failures": [], "autocut_narration_sha256": sha256(tmp_path / "narration.json"), "autocut_emotion_presets_sha256": "preset-a"}
+    atomic_write_json(tmp_path / "tts_meta.json", meta)
+    assert validate_manju_tts_output(tmp_path, script, emotion_presets_sha256="preset-a") == 1
+    meta["segments"][0]["emotion"] = "neutral"
+    atomic_write_json(tmp_path / "tts_meta.json", meta)
+    with pytest.raises(ValueError, match="情绪标签"):
+        validate_manju_tts_output(tmp_path, script)
+    meta["segments"][0]["emotion"] = "sudden_notice"
+    atomic_write_json(tmp_path / "tts_meta.json", meta)
+    atomic_write_json(tmp_path / "narration.json", [{**script[0], "narration": "她又回来了。"}])
+    with pytest.raises(ValueError, match="文案已变更"):
+        validate_manju_tts_output(tmp_path, script)
+    atomic_write_json(tmp_path / "narration.json", script)
+    with pytest.raises(ValueError, match="情绪模板已变更"):
+        validate_manju_tts_output(tmp_path, script, emotion_presets_sha256="preset-b")
+
+
+def test_manju_briefs_carry_visual_evidence_and_local_emotion_choices(tmp_path):
+    from lib.recap_core import build_clip_brief, build_narration_brief
+    from lib.runtime import atomic_write_json, read_json
+
+    cosy = tmp_path / "cosy" / "app"
+    cosy.mkdir(parents=True)
+    (cosy / "emotion_presets.yaml").write_text("emotion_presets:\n  sudden_notice:\n    mode: instruct2\n", encoding="utf-8")
+    atomic_write_json(tmp_path / "autocut_task.json", {
+        "title": "漫剧", "genre": "manju", "target_minutes": 1,
+        "cosyvoice_root": str(cosy.parent),
+    })
+    atomic_write_json(tmp_path / "multi_source_manifest.json", {"sources": [{
+        "source_id": "S01", "source_path": "story_001.mp4", "source_work_dir": "sources/S01"
+    }]})
+    source_dir = tmp_path / "sources" / "S01"
+    (source_dir / "storyboard").mkdir(parents=True)
+    atomic_write_json(source_dir / "storyboard" / "source_storyboard.json", {"frames": []})
+    atomic_write_json(source_dir / "asr_result.json", [{"start": 1, "end": 3, "text": "哥哥？"}])
+    atomic_write_json(source_dir / "silence_periods.json", [])
+    atomic_write_json(source_dir / "speech_boundary_anchors.json", {})
+    (tmp_path / "voice_sample").mkdir()
+    atomic_write_json(tmp_path / "voice_sample" / "measurement.json", {"characters_per_second": 4.0})
+    clip_brief = read_json(build_clip_brief(tmp_path))
+    assert clip_brief["genre"] == "manju"
+    assert Path(clip_brief["sources"][0]["storyboard_json"]).is_file()
+    assert clip_brief["creative_requirements"]
+
+    atomic_write_json(tmp_path / "clip_plan_validated.json", {
+        "total_duration": 8.0,
+        "clips": [{"source_id": "S01", "source_start": 0.0, "source_end": 8.0, "output_start": 0.0, "output_end": 8.0}],
+    })
+    atomic_write_json(tmp_path / "recap_story_plan.json", {"pov": "第三人称", "hook": "哥哥为何装不认识她", "spine": "重逢", "chapters": ["重逢"]})
+    atomic_write_json(tmp_path / "visual_audio_board.json", {"clips": [{"source_id": "S01", "character_emotion": "惊讶", "emotion_evidence": "对白", "reason": "重逢"}]})
+    narration_brief = read_json(build_narration_brief(tmp_path))
+    assert narration_brief["local_emotion_presets"] == ["neutral", "sudden_notice"]
+    assert narration_brief["creative_requirements"]
+
+
+def test_manju_brief_discovers_cosyvoice_when_task_root_is_empty(tmp_path, monkeypatch):
+    from lib.recap_core import build_narration_brief
+    from lib.runtime import atomic_write_json, read_json
+
+    cosy_app = tmp_path / "cosy" / "app"
+    cosy_app.mkdir(parents=True)
+    (cosy_app / "engine.py").write_text("# stub\n", encoding="utf-8")
+    (cosy_app / "emotion_presets.yaml").write_text(
+        "emotion_presets:\n  calm_explain:\n    mode: instruct2\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("AUTOCUT_COSYVOICE_ROOT", str(cosy_app.parent))
+
+    atomic_write_json(tmp_path / "autocut_task.json", {
+        "title": "漫剧自动探测", "genre": "manju", "target_minutes": 1, "cosyvoice_root": "",
+    })
+    atomic_write_json(tmp_path / "multi_source_manifest.json", {"sources": [{
+        "source_id": "S01", "source_path": "story_001.mp4", "source_work_dir": "sources/S01"
+    }]})
+    source_dir = tmp_path / "sources" / "S01"
+    source_dir.mkdir(parents=True)
+    atomic_write_json(source_dir / "asr_result.json", [{"start": 1, "end": 3, "text": "继续"}])
+    (tmp_path / "voice_sample").mkdir()
+    atomic_write_json(tmp_path / "voice_sample" / "measurement.json", {"characters_per_second": 4.0})
+    atomic_write_json(tmp_path / "clip_plan_validated.json", {
+        "total_duration": 8.0,
+        "clips": [{"source_id": "S01", "source_start": 0.0, "source_end": 8.0, "output_start": 0.0, "output_end": 8.0}],
+    })
+    atomic_write_json(tmp_path / "recap_story_plan.json", {"pov": "第三人称", "hook": "钩子", "spine": "主线", "chapters": ["一"]})
+    atomic_write_json(tmp_path / "visual_audio_board.json", {"clips": [{"source_id": "S01", "character_emotion": "克制", "emotion_evidence": "原声", "reason": "推进"}]})
+
+    brief = read_json(build_narration_brief(tmp_path))
+    assert brief["local_emotion_presets"] == ["neutral", "calm_explain"]
+
+
+def test_vendor_media_normalizes_near_square_sar_1080x1920():
+    import subprocess
+
+    vendor_scripts = Path(__file__).resolve().parents[1] / "vendor" / "video-recap" / "scripts"
+    code = (
+        "import json, media; "
+        "geom = media._geometry_from_stream({"
+        "'width': 1080, 'height': 1920, 'sample_aspect_ratio': '980:981', "
+        "'r_frame_rate': '25/1', 'avg_frame_rate': '25/1'}); "
+        "print(json.dumps({'w': geom[0], 'h': geom[1], 'src': geom.facts['display_aspect_source']}))"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], cwd=vendor_scripts, capture_output=True, text=True, check=True)
+    result = json.loads(proc.stdout.strip())
+    assert result == {"w": 1080, "h": 1920, "src": "near_square_sar_normalized"}
+
+
+def test_doctor_checks_emotion_presets_for_manju_mode(tmp_path, monkeypatch, capsys):
+    import doctor
+
+    cosy_app = tmp_path / "cosy" / "app"
+    cosy_app.mkdir(parents=True)
+    (cosy_app / "engine.py").write_text("# stub\n", encoding="utf-8")
+    tts_py = tmp_path / "python.exe"
+    tts_py.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(doctor, "_check_binary", lambda p: {"ok": True, "path": p, "version": "6.1"})
+    monkeypatch.setattr(doctor, "_check_tts_python", lambda p: {"ok": True, "path": str(tts_py), "cuda": True})
+    monkeypatch.setattr(doctor, "query_nvidia_smi", lambda **kw: {"available": True, "gate_ok": True})
+    monkeypatch.setattr(doctor, "verify_bundled_voices", lambda: [{"voice_id": "V027", "sha256_ok": True}])
+    monkeypatch.setattr(doctor, "load_config", lambda path=None: {
+        "env": {"ffmpeg": "ffmpeg", "ffprobe": "ffprobe"},
+        "recap": {"cosyvoice_root": str(cosy_app.parent), "tts_python": str(tts_py), "default_voice": "V027"},
+        "gpu": {"max_memory_mib": 6000, "max_utilization_pct": 95},
+    })
+
+    rc_short = doctor.main(["--work-root", str(tmp_path)])
+    out_short = json.loads(capsys.readouterr().out)
+    assert rc_short == 0
+    assert out_short["ready"] is True
+    assert out_short["manju_ready"] is False
+    assert out_short["cosyvoice"]["emotion_presets_ok"] is False
+
+    rc_manju_fail = doctor.main(["--work-root", str(tmp_path), "--genre", "manju"])
+    out_manju_fail = json.loads(capsys.readouterr().out)
+    assert rc_manju_fail == 1
+    assert out_manju_fail["ready"] is False
+
+    (cosy_app / "emotion_presets.yaml").write_text("emotion_presets:\n  calm_explain:\n    mode: instruct2\n", encoding="utf-8")
+    rc_manju_ok = doctor.main(["--work-root", str(tmp_path), "--genre", "manju"])
+    out_manju_ok = json.loads(capsys.readouterr().out)
+    assert rc_manju_ok == 0
+    assert out_manju_ok["ready"] is True
+    assert out_manju_ok["manju_ready"] is True
+    assert out_manju_ok["cosyvoice"]["emotion_presets_count"] == 1

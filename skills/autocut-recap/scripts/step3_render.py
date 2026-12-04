@@ -30,6 +30,8 @@ from lib.runtime import (
 )
 from lib.shotcut_recap import export_shotcut
 from lib.stem_mix import remix_with_intact_bgm_and_ducked_vocals
+from lib.manju import emotion_preset_info, prepare_editorial_review, validate_manju_narration, validate_manju_tts_output
+from lib.optional_exports import export_jianying
 
 
 def _find_rendered_mp4(raw_out_dir: Path) -> Path:
@@ -48,6 +50,9 @@ def main(argv=None) -> int:
     parser.add_argument("--skip-shotcut", action="store_true", help="Skip 8-track Shotcut .mlt export")
     parser.add_argument("--bgm", default="", help="Optional external instrumental BGM file (.mp3/.wav/.flac) looped smoothly underneath")
     parser.add_argument("--remix-only", action="store_true", help="Reuse existing narration.wav & output.mp4 to remix audio only")
+    parser.add_argument("--export-jianying", action="store_true", help="Also export an editable JianYing draft using the bundled exporter")
+    parser.add_argument("--jianying-no-bundle-media", action="store_true", help="Reference source media in place instead of bundling it in the JianYing draft")
+    parser.add_argument("--editorial-review", action="store_true", help="Create an optional human creative-review checklist; it remains pending until checked")
     parser.add_argument("--config", default=None)
     args = parser.parse_args(argv)
 
@@ -66,6 +71,15 @@ def main(argv=None) -> int:
     narration = read_json(narration_path)
     if not isinstance(narration, list) or not narration:
         raise ValueError("narration.json 必须是非空数组")
+    emotion_preset_sha = None
+    expressive_count = 0
+    if data.get("genre") == "manju":
+        from lib.runtime import discover_cosyvoice_root
+        cosy_root = discover_cosyvoice_root(str(data.get("cosyvoice_root") or ""))
+        if cosy_root is None:
+            raise RuntimeError("漫剧情绪配音需要本地 Fun-CosyVoice3 引擎")
+        available_emotions, emotion_preset_sha = emotion_preset_info(cosy_root)
+        expressive_count = validate_manju_narration(narration, available_emotions=available_emotions)
     tol = float((cfg.get("recap") or {}).get("handoff_tolerance_sec", 0.001))
     validate_original_handoffs(narration, protected_audio(plan_validated), tolerance_sec=tol)
 
@@ -78,6 +92,12 @@ def main(argv=None) -> int:
         raw_out_dir.mkdir(parents=True, exist_ok=True)
         run_upstream_skill(task_path, output_dir=raw_out_dir)
         raw_mp4 = _find_rendered_mp4(raw_out_dir)
+
+    narration_wav = work_dir / "narration.wav"
+    if data.get("genre") == "manju" and (not narration_wav.is_file() or narration_wav.stat().st_size == 0):
+        raise RuntimeError("漫剧模式必须生成非空的 narration.wav 配音音频")
+    if data.get("genre") == "manju":
+        validate_manju_tts_output(work_dir, narration, emotion_presets_sha256=emotion_preset_sha or "")
 
     delivery_dir = (
         Path(args.delivery_dir).expanduser().resolve()
@@ -105,6 +125,18 @@ def main(argv=None) -> int:
     if not args.skip_shotcut:
         shotcut_mlt = export_shotcut(work_dir, title=data.get("title") or "")
 
+    jianying_draft = None
+    if args.export_jianying:
+        jianying_draft = export_jianying(
+            work_dir / "timeline.json", delivery_dir,
+            name=f"{safe_title}-剪映草稿", bundle_media=not args.jianying_no_bundle_media,
+        )
+
+    editorial_review = None
+    final_video_sha256 = sha256(final_mp4)
+    if args.editorial_review:
+        editorial_review = prepare_editorial_review(work_dir, video_path=final_mp4, video_sha256=final_video_sha256)
+
     cover_dst = None
     if data.get("cover_image") and Path(data["cover_image"]).is_file():
         src_cov = Path(data["cover_image"])
@@ -120,16 +152,22 @@ def main(argv=None) -> int:
         "schema": "autocut_recap_delivery_v1",
         "created_at": now_iso(),
         "title": data.get("title") or safe_title,
+        "genre": data.get("genre", "short_drama"),
         "series_code": data.get("series_code") or "",
         "task_dir": str(work_dir),
         "delivery_dir": str(delivery_dir),
         "source_manifest": data.get("manifest_path"),
         "cover_image": str(cover_dst.resolve()) if cover_dst else None,
         "voice": voice_binding,
+        "narration_performance": {
+            "mode": "local_segment_emotion" if data.get("genre") == "manju" else "stable_zero_shot",
+            "expressive_segments": expressive_count,
+            "emotion_presets_sha256": emotion_preset_sha,
+        },
         "audio_mix": mix_info,
         "video": {
             "path": str(final_mp4.resolve()),
-            "sha256": sha256(final_mp4),
+            "sha256": final_video_sha256,
             "size_bytes": final_mp4.stat().st_size,
             "duration_sec": float(timeline_doc.get("duration") or 0),
             "canvas": timeline_doc.get("canvas"),
@@ -140,11 +178,18 @@ def main(argv=None) -> int:
             "visual_audio_board_json": str((work_dir / "visual_audio_board.json").resolve()) if (work_dir / "visual_audio_board.json").is_file() else None,
             "clip_plan_validated_json": str((work_dir / "clip_plan_validated.json").resolve()),
             "narration_json": str(narration_path.resolve()),
+            "story_index_json": str((work_dir / "story_index.json").resolve()) if (work_dir / "story_index.json").is_file() else None,
+            "narration_wav": str(narration_wav.resolve()) if narration_wav.is_file() else None,
+            "subtitle_srt": str((work_dir / "subtitles.srt").resolve()) if (work_dir / "subtitles.srt").is_file() else None,
+            "subtitle_ass": str((work_dir / "subtitles.ass").resolve()) if (work_dir / "subtitles.ass").is_file() else None,
             "timeline_json": str((work_dir / "timeline.json").resolve()) if (work_dir / "timeline.json").is_file() else None,
             "final_qc_json": str((work_dir / "final_qc.json").resolve()) if (work_dir / "final_qc.json").is_file() else None,
             "audible_source_evidence_json": str((work_dir / "autocut_audible_source_evidence.json").resolve()) if (work_dir / "autocut_audible_source_evidence.json").is_file() else None,
             "shotcut_mlt": str(shotcut_mlt.resolve()) if shotcut_mlt else None,
+            "jianying_draft": str(jianying_draft.resolve()) if jianying_draft else None,
+            "editorial_review_json": str(editorial_review.resolve()) if editorial_review else None,
         },
+        "editorial_review_status": "pending" if editorial_review else None,
         "final_qc": final_qc,
     }
     manifest_path = delivery_dir / "recap_delivery_manifest.json"
@@ -159,6 +204,8 @@ def main(argv=None) -> int:
         "video_path": manifest["video"]["path"],
         "duration_sec": manifest["video"]["duration_sec"],
         "shotcut_mlt": manifest["files"]["shotcut_mlt"],
+        "jianying_draft": manifest["files"]["jianying_draft"],
+        "editorial_review_status": manifest["editorial_review_status"],
         "voice_id": voice_binding.get("voice_id"),
     })
     return 0

@@ -20,11 +20,15 @@ def test_bundled_curated_voices_sha256_and_resolution():
     from lib.voice_catalog import DEFAULT_VOICE_ID, resolve_voice, verify_bundled_voices
 
     results = verify_bundled_voices()
-    assert len(results) == 4
+    assert len(results) == 5
     assert all(r["exists"] and r["sha256_ok"] for r in results)
 
+    v_default = resolve_voice("", cosyvoice_root=None)
+    assert v_default["voice_id"] == DEFAULT_VOICE_ID == "USER_初见玫瑰_参考人声_20261203"
+    assert Path(v_default["reference_audio"]).is_file()
+
     v = resolve_voice("V027", cosyvoice_root=None)
-    assert v["voice_id"] == DEFAULT_VOICE_ID
+    assert v["voice_id"] == "V027_男32_阴柔男配高闷快_配角_中性"
     assert v["preset"] == "short_video_stable"
     assert v["mode"] == "zero_shot"
     assert Path(v["reference_audio"]).is_file()

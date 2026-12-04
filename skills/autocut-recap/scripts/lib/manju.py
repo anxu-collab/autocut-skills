@@ -1,0 +1,187 @@
+"""Opt-in animated-drama creative contracts and human editorial review."""
+from __future__ import annotations
+
+import math
+import re
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+import yaml
+
+from lib.runtime import atomic_write_json, read_json, sha256
+
+
+REVIEW_CHECKS = (
+    ("plot", "剧情主线、伏笔与结局连贯"),
+    ("characters", "跨集人物称呼一致"),
+    ("humor", "笑点有原片依据且语气合适"),
+    ("sound_picture", "旁白与当下画面对应"),
+    ("voice", "音色一致且配音情绪自然"),
+    ("original_dialogue", "必保原声完整可听"),
+    ("technical", "字幕、音量、衔接和主体构图合格"),
+)
+
+
+def validate_manju_plan(work_dir: Path) -> None:
+    """Require both existing creative handoff files before cutting a manju task."""
+    root = Path(work_dir)
+    story = read_json(root / "recap_story_plan.json")
+    if not isinstance(story, dict) or not all(story.get(k) for k in ("pov", "hook", "spine", "chapters")):
+        raise ValueError("漫剧模式需要 recap_story_plan.json 的 pov、hook、spine 和 chapters")
+    if not isinstance(story["chapters"], list) or not all(isinstance(x, str) and x.strip() for x in story["chapters"]):
+        raise ValueError("recap_story_plan.json 的 chapters 必须是非空章节列表")
+    board = read_json(root / "visual_audio_board.json")
+    if not isinstance(board, dict) or not isinstance(board.get("clips"), list) or not board["clips"]:
+        raise ValueError("漫剧模式需要包含 clips 的 visual_audio_board.json")
+    for i, clip in enumerate(board["clips"], 1):
+        if not isinstance(clip, dict) or any(not isinstance(clip.get(k), str) or not clip[k].strip()
+                                             for k in ("source_id", "reason", "character_emotion", "emotion_evidence")):
+            raise ValueError(f"visual_audio_board.json 第 {i} 段需要 source_id、reason、character_emotion 和 emotion_evidence")
+
+
+def emotion_preset_info(cosyvoice_root: Path) -> tuple[set[str], str]:
+    """Read local preset names and identity without loading the GPU model."""
+    path = Path(cosyvoice_root) / "app" / "emotion_presets.yaml"
+    if not path.is_file():
+        raise FileNotFoundError(f"缺少本地情绪模板：{path}")
+    doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    presets = doc.get("emotion_presets")
+    if not isinstance(presets, dict) or not presets:
+        raise ValueError(f"本地情绪模板为空：{path}")
+    return set(presets), sha256(path)
+
+
+def validate_manju_narration(narration: Any, *, available_emotions: set[str]) -> int:
+    """Require grounded acting labels outside spoken text and short instruct2 takes."""
+    if not isinstance(narration, list) or not narration:
+        raise ValueError("漫剧解说需要非空的 narration.json")
+    expressive = 0
+    for i, segment in enumerate(narration, 1):
+        if not isinstance(segment, dict):
+            raise ValueError(f"第 {i} 段 narration 必须是对象")
+        emotion = segment.get("emotion")
+        if not isinstance(emotion, str) or not emotion:
+            raise ValueError(f"第 {i} 段缺少 emotion 情绪标签")
+        if emotion != "neutral" and emotion not in available_emotions:
+            raise ValueError(f"第 {i} 段 emotion={emotion!r} 不支持；可用：{sorted(available_emotions)}、neutral")
+        text = segment.get("narration")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"第 {i} 段旁白为空")
+        if re.search(r"[（(【\[]\s*(?:震惊|惊讶|激动|无奈|笑|叹气|哭|愤怒|调侃|紧张)[^）)】\]]{0,12}[）)】\]]", text):
+            raise ValueError(f"第 {i} 段把舞台指令写进了旁白文本")
+        if emotion != "neutral":
+            start, end = segment.get("start"), segment.get("end")
+            if not isinstance(start, (int, float)) or not isinstance(end, (int, float)) or end - start > 18:
+                raise ValueError(f"第 {i} 段情绪配音窗口过长；请拆成不超过 18 秒的短段")
+            expressive += 1
+    if not expressive:
+        raise ValueError("漫剧解说至少一段需要非 neutral 的 emotion 情绪标签")
+    return expressive
+
+
+def validate_manju_tts_output(work_dir: Path, narration: list[dict], *, emotion_presets_sha256: str = "") -> int:
+    """Reject missing or mismatched emotional takes before rendering a manju delivery."""
+    meta = read_json(Path(work_dir) / "tts_meta.json")
+    if not isinstance(meta, dict) or meta.get("failures"):
+        raise ValueError("漫剧配音缺少完整的 tts_meta.json 或有失败段")
+    narration_path = Path(work_dir) / "narration.json"
+    if not narration_path.is_file() or meta.get("autocut_narration_sha256") != sha256(narration_path):
+        raise ValueError("解说文案已变更，需重新运行配音后再合成")
+    if emotion_presets_sha256 and meta.get("autocut_emotion_presets_sha256") != emotion_presets_sha256:
+        raise ValueError("情绪模板已变更，需重新运行配音后再合成")
+    segments = meta.get("segments")
+    if not isinstance(segments, list) or len(segments) != len(narration):
+        raise ValueError("漫剧配音段数与解说文案不一致")
+    by_index = {item.get("index"): item for item in segments if isinstance(item, dict)}
+    for i, authored in enumerate(narration):
+        voiced = by_index.get(i)
+        if not voiced or voiced.get("emotion") != authored.get("emotion"):
+            raise ValueError(f"第 {i + 1} 段配音情绪标签与解说文案不一致")
+        path = Path(voiced.get("audio_path") or "")
+        if not path.is_file() or path.stat().st_size == 0 or float(voiced.get("audio_duration") or 0) <= 0:
+            raise ValueError(f"第 {i + 1} 段配音音频缺失或时长无效")
+    return len(segments)
+
+
+def _check_evidence(row: Any, source_ids: set[str], label: str) -> None:
+    if not isinstance(row, dict):
+        raise ValueError(f"{label} 必须是对象")
+    sid = row.get("source_id")
+    if sid not in source_ids:
+        raise ValueError(f"{label} 的 source_id={sid!r} 不在片源中")
+    start, end = row.get("start"), row.get("end")
+    if any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) for x in (start, end)) or not 0 <= start < end:
+        raise ValueError(f"{label} 的时间范围无效")
+
+
+def validate_story_index(work_dir: Path) -> Optional[Dict[str, Any]]:
+    """Validate an optional Agent-authored cross-episode index against real source IDs."""
+    root = Path(work_dir)
+    path = root / "story_index.json"
+    if not path.is_file():
+        return None
+    doc = read_json(path)
+    manifest = read_json(root / "multi_source_manifest.json") or {}
+    source_ids = {s.get("source_id") for s in manifest.get("sources") or [] if isinstance(s, dict)}
+    if not isinstance(doc, dict) or doc.get("schema") != "autocut_recap_story_index_v1":
+        raise ValueError("story_index.json 的 schema 必须为 autocut_recap_story_index_v1")
+    if not isinstance(doc.get("characters"), list) or not isinstance(doc.get("beats"), list):
+        raise ValueError("story_index.json 需要 characters 和 beats 数组")
+    names: set[str] = set()
+    for i, char in enumerate(doc["characters"], 1):
+        if not isinstance(char, dict) or not isinstance(char.get("name"), str) or not char["name"].strip():
+            raise ValueError(f"第 {i} 个人物缺少称呼")
+        aliases = char.get("aliases", [])
+        if not isinstance(aliases, list) or any(not isinstance(a, str) or not a.strip() for a in aliases):
+            raise ValueError(f"第 {i} 个人物的别称无效")
+        for name in [char["name"], *aliases]:
+            key = name.strip().casefold()
+            if key in names:
+                raise ValueError(f"人物称呼重复或冲突：{name}")
+            names.add(key)
+        evidence = char.get("evidence", [])
+        if not isinstance(evidence, list) or not evidence:
+            raise ValueError(f"人物 {char['name']} 缺少来源证据")
+        for j, row in enumerate(evidence, 1):
+            _check_evidence(row, source_ids, f"人物 {char['name']} 证据 {j}")
+    for i, beat in enumerate(doc["beats"], 1):
+        _check_evidence(beat, source_ids, f"剧情节点 {i}")
+        if not isinstance(beat.get("summary"), str) or not beat["summary"].strip():
+            raise ValueError(f"剧情节点 {i} 缺少 summary")
+    return doc
+
+
+def prepare_editorial_review(work_dir: Path, *, video_path: Path, video_sha256: str = "") -> Path:
+    """Create an opt-in review sheet; never overwrite a reviewer-filled sheet."""
+    suffix = f"-{video_sha256[:12]}" if video_sha256 else ""
+    path = Path(work_dir) / f"editorial_review{suffix}.json"
+    if path.is_file():
+        existing = read_json(path)
+        if (not isinstance(existing, dict) or existing.get("video_path") != str(Path(video_path).resolve())
+                or (video_sha256 and existing.get("video_sha256") != video_sha256)):
+            raise ValueError("已有 editorial_review.json 对应其他成片，请另建复核记录")
+        return path
+    atomic_write_json(path, {
+        "schema": "autocut_recap_editorial_review_v1",
+        "video_path": str(Path(video_path).resolve()),
+        "video_sha256": video_sha256,
+        "status": "pending",
+        "checks": [{"id": key, "label": label, "result": "pending", "note": ""} for key, label in REVIEW_CHECKS],
+        "issues": [],
+    })
+    return path
+
+
+def validate_editorial_review(path: Path) -> Dict[str, Any]:
+    """Only a fully completed review can be reported as passing."""
+    doc = read_json(path)
+    if not isinstance(doc, dict) or doc.get("schema") != "autocut_recap_editorial_review_v1":
+        raise ValueError("editorial_review.json 格式无效")
+    checks = doc.get("checks")
+    if not isinstance(checks, list) or {c.get("id") for c in checks if isinstance(c, dict)} != {k for k, _ in REVIEW_CHECKS}:
+        raise ValueError("editorial_review.json 检查项不完整")
+    if any(c.get("result") not in {"pass", "fail"} or not str(c.get("note") or "").strip() for c in checks):
+        raise ValueError("人工复核未完成：每项需填 pass/fail 和说明")
+    if any(c["result"] == "fail" for c in checks):
+        raise ValueError("人工复核未通过，请记录问题并返修")
+    return {**doc, "status": "pass"}

@@ -1,15 +1,27 @@
 schema: autocut_recap_voices_v1
-default_voice_id: V027_男32_阴柔男配高闷快_配角_中性
+default_voice_id: USER_初见玫瑰_参考人声_20261203
 default_preset: short_video_stable
-preset_policy: Always use zero_shot (short_video_stable, speed=1.0, sentence_gap_ms=160).
-  Never use instruct2/product_explain on >20s narration to prevent emotion-instruction
-  leakage.
+preset_policy: Always use zero_shot (short_video_stable, speed=1.0, sentence_gap_ms=160) for standard
+  short_drama, or lock a single steady baseline (recommended calm_explain with tts_speed=1.13) for
+  manju mode. Never switch moods per sentence or bounce between zero_shot and multiple instruct2
+  presets.
 voices:
-  V027_男32_阴柔男配高闷快_配角_中性:
-    display_name: 默认男声解说（AutoCut 实测定稿）
-    gender: male
+  USER_初见玫瑰_参考人声_20261203:
+    display_name: 默认女声解说（用户指定参考人声定稿）
+    gender: female
     recommended_default: true
-    note: 《红英卤味摊》v6 实测定稿男声，清晰稳定、节奏利落，默认首选
+    note: 用户指定作为默认解说参考人声（已用 vocal_remover 隔离纯人声），往后解说任务默认选用此音色
+    reference_audio: voices/USER_chujian_reference.wav
+    reference_sha256: eab49823f76a092ee6dbd408885578c9a31792c0071e8d347e6842df0b1e2c51
+    reference_text: 今天的不开心就到此为止吧。明天依旧光芒万丈哦，宝贝。
+    language: zh
+    default_preset: short_video_stable
+    mode: zero_shot
+  V027_男32_阴柔男配高闷快_配角_中性:
+    display_name: 备选男声解说（AutoCut 实测定稿）
+    gender: male
+    recommended_default: false
+    note: 《红英卤味摊》v6 实测定稿男声，清晰稳定、节奏利落
     reference_audio: voices/V027_男32_阴柔男配高闷快_配角_中性.wav
     reference_sha256: 55927a8d53b6f3cd42694f69670601f5381f8697dc254671aa3f809dca187214
     reference_text: “你终于来了。”他抬眼看我，语气平静得有些反常，“我还以为，你会一直躲着我。” 我握紧手里的信，勉强笑了一下：“我没有躲。我只是……还没想好该怎么面对你。”

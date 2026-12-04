@@ -17,17 +17,19 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from lib.manju import emotion_preset_info
 from lib.runtime import (
     LOCAL_CONFIG_PATH,
     SKILL_ROOT,
     VENDOR_RECAP_DIR,
+    discover_cosyvoice_root,
     load_config,
     print_json_result,
     query_nvidia_smi,
 )
 from lib.voice_catalog import DEFAULT_VOICE_ID, verify_bundled_voices
 
-REQUIRED_PACKAGES = ["yaml", "PIL", "numpy", "soundfile", "packaging"]
+REQUIRED_PACKAGES = ["yaml", "PIL", "numpy", "soundfile", "packaging", "cv2"]
 
 
 def _check_binary(bin_path: str) -> Dict[str, Any]:
@@ -69,6 +71,7 @@ def main(argv=None) -> int:
     parser.add_argument("--cosyvoice-root", default="")
     parser.add_argument("--tts-python", default="")
     parser.add_argument("--default-voice", default="")
+    parser.add_argument("--genre", choices=["short_drama", "manju"], default="short_drama")
     parser.add_argument("--save-local", action="store_true", help="Persist overrides into configs/local.yaml")
     parser.add_argument("--config", default=None)
     args = parser.parse_args(argv)
@@ -118,8 +121,25 @@ def main(argv=None) -> int:
     bundled_voices = verify_bundled_voices()
     voices_ok = bool(bundled_voices) and all(v["sha256_ok"] for v in bundled_voices)
 
-    cosy_root = cfg["recap"].get("cosyvoice_root") or ""
-    cosy_engine_ok = bool(cosy_root and (Path(cosy_root) / "app" / "engine.py").is_file())
+    configured_cosy = str(cfg["recap"].get("cosyvoice_root") or "").strip()
+    if configured_cosy:
+        cosy_root_path = Path(configured_cosy).expanduser()
+        cosy_engine_ok = (cosy_root_path / "app" / "engine.py").is_file()
+    else:
+        cosy_root_path = discover_cosyvoice_root("")
+        cosy_engine_ok = cosy_root_path is not None
+    cosy_root = str(cosy_root_path) if cosy_root_path else ""
+    emotion_presets_ok = False
+    emotion_presets_count = 0
+    emotion_presets_error = None
+    emotion_presets_path = str(cosy_root_path / "app" / "emotion_presets.yaml") if cosy_root_path else ""
+    if cosy_engine_ok and cosy_root_path is not None:
+        try:
+            presets, _ = emotion_preset_info(cosy_root_path)
+            emotion_presets_ok = True
+            emotion_presets_count = len(presets)
+        except Exception as exc:
+            emotion_presets_error = str(exc)
     tts_py_info = _check_tts_python(cfg["recap"].get("tts_python") or "")
     nvidia_info = query_nvidia_smi(
         max_memory_mib=int((cfg.get("gpu") or {}).get("max_memory_mib", 6000)),
@@ -157,6 +177,15 @@ def main(argv=None) -> int:
                 "scripts/doctor.py --cosyvoice-root <DIR> --tts-python <PYTHON> --save-local."
             ),
         })
+    if cosy_engine_ok and not emotion_presets_ok:
+        remediation.append({
+            "id": "cosyvoice_emotion_presets_missing",
+            "severity": "blocking" if args.genre == "manju" else "warning",
+            "message": (
+                f"Fun-CosyVoice3 is missing valid app/emotion_presets.yaml ({emotion_presets_error or 'not found'}). "
+                "Standard short_drama works, but --genre manju requires emotion_presets.yaml."
+            ),
+        })
     if not voices_ok:
         remediation.append({
             "id": "bundled_voices_corrupt",
@@ -176,7 +205,7 @@ def main(argv=None) -> int:
             "message": f"Free disk space {free_gb} GB < {args.min_disk_gb} GB at {disk_target}.",
         })
 
-    ready = all([
+    base_ready = all([
         ffmpeg_info["ok"],
         ffprobe_info["ok"],
         not missing_pkgs,
@@ -185,9 +214,13 @@ def main(argv=None) -> int:
         cosy_engine_ok,
         tts_py_info["ok"],
     ])
+    manju_ready = bool(base_ready and emotion_presets_ok)
+    ready = manju_ready if args.genre == "manju" else base_ready
 
     print_json_result({
         "ready": ready,
+        "manju_ready": manju_ready,
+        "genre": args.genre,
         "skill": "autocut-recap",
         "skill_root": str(SKILL_ROOT),
         "python": sys.executable,
@@ -205,6 +238,10 @@ def main(argv=None) -> int:
             "ok": cosy_engine_ok and tts_py_info["ok"],
             "root": cosy_root,
             "engine_found": cosy_engine_ok,
+            "emotion_presets_ok": emotion_presets_ok,
+            "emotion_presets_count": emotion_presets_count,
+            "emotion_presets_path": emotion_presets_path,
+            "emotion_presets_error": emotion_presets_error,
             "tts_python": tts_py_info,
         },
         "gpu": {"nvidia_smi": nvidia_info},

@@ -24,8 +24,20 @@ from lib.runtime import (
     atomic_write_json,
     discover_cosyvoice_root,
     read_json,
+    sha256,
 )
 from lib.voice_catalog import resolve_voice
+from lib.emotion_bridge import install_local_emotion_bridge
+from lib.manju import emotion_preset_info
+
+# Keep the selected emotion, but make the common calm narration sound like spoken
+# storytelling instead of a soft, breathy performance. This only overrides the
+# local instruct2 instruction for calm_explain; no timing or emotion labels change.
+CALM_NARRATOR_TONE = (
+    "像朋友刚看到一段抓马剧情，忍不住快速讲给人听，声音轻快、有精神。"
+    "整体说话偏快，句子连贯往前走；离谱反差轻轻调侃，重点词点一下就走。"
+    "语调起伏短而自然，尾字利落收住，不拉长音，保持同一音色。"
+)
 
 
 def understanding(data: dict) -> None:
@@ -121,6 +133,30 @@ def voiceover(data: dict, task_dir: Path) -> None:
     atomic_write_json(binding_path, binding)
     fingerprint = hashlib.sha256(binding_path.read_bytes()).hexdigest()[:16]
     key = f"{voice_id}:{fingerprint}"
+    active_emotion = lambda: None
+    if data.get("genre") == "manju":
+        _, preset_sha = emotion_preset_info(cosy_root)
+        tone_sha = hashlib.sha256(CALM_NARRATOR_TONE.encode("utf-8")).hexdigest()
+        speed_key = data.get("tts_speed")
+        gap_key = data.get("tts_sentence_gap_ms")
+        cache_sha = hashlib.sha256(
+            f"{preset_sha}:{tone_sha}:{speed_key}:{gap_key}".encode("utf-8")
+        ).hexdigest()
+        active_emotion = install_local_emotion_bridge(stage, emotion_config_sha256=cache_sha)
+        original_meta = stage._build_tts_meta
+
+        def build_meta(segments, engine, narration_name, failures):
+            meta = original_meta(segments, engine, narration_name, failures)
+            if "--narration" in sys.argv:
+                authored_path = Path(sys.argv[sys.argv.index("--narration") + 1])
+            else:
+                authored_path = Path(sys.argv[sys.argv.index("--work-dir") + 1]) / narration_name
+            meta["autocut_narration_sha256"] = sha256(authored_path)
+            meta["autocut_emotion_presets_sha256"] = preset_sha
+            meta["autocut_narrator_tone_sha256"] = tone_sha
+            return meta
+
+        stage._build_tts_meta = build_meta
 
     def configure(config, _environ):
         config["index_tts_voice"] = key
@@ -155,7 +191,16 @@ def voiceover(data: dict, task_dir: Path) -> None:
                 "language": "zh",
                 "default_preset": binding["preset"],
             }
-        result = eng.generate(text, voice_id, binding["preset"], output_path=str(output))
+        eng_kwargs = {"output_path": str(output), "emotion": active_emotion()}
+        if eng_kwargs["emotion"] == "calm_explain":
+            eng_kwargs["instruction"] = CALM_NARRATOR_TONE
+        if data.get("tts_seed") is not None:
+            eng_kwargs["seed"] = int(data["tts_seed"])
+        if data.get("tts_speed") is not None:
+            eng_kwargs["speed"] = float(data["tts_speed"])
+        if data.get("tts_sentence_gap_ms") is not None:
+            eng_kwargs["sentence_gap_ms"] = int(data["tts_sentence_gap_ms"])
+        result = eng.generate(text, voice_id, binding["preset"], **eng_kwargs)
         if not result.get("success") or not Path(output).is_file():
             raise RuntimeError(f"本机配音失败：{result.get('error', '没有音频')}")
         return {"provider": "index-tts", "requested_voice": key}

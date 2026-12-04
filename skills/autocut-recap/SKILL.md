@@ -1,12 +1,8 @@
 ---
 name: autocut-recap
 description: >-
-  Standalone 3-step short-drama narration recap production skill. Consumes autocut-story's delivery_manifest.json
-  (or story_NNN.mp4 + timeline_map.json), creates title-aligned recap directories, delegates story/clip planning and
-  narration writing to the host Agent (zero external LLM API keys), synthesizes high-quality Chinese narration using
-  bundled curated voices (V027 default male + V047/V050/V051 female narration) on local Fun-CosyVoice3 (zero_shot
-  short_video_stable), enforces triple original-dialogue handoff guards, and exports the final recap MP4 plus an
-  8-track Chinese Shotcut MLT project.
+  Use when turning autocut-story delivery_manifest.json or story_NNN.mp4 plus timeline_map.json into a Chinese
+  narrated short-drama or animated-drama (漫剧) recap, including local voiceover and an editable project.
 ---
 
 # AutoCut Recap Standalone Skill
@@ -19,18 +15,21 @@ It takes rendered story cuts (`delivery_manifest.json` from `autocut-story`, or 
 - **Host Agent owns (2 creative takeovers — zero external LLM API keys)**:
   1. **Agent Takeover 1 (UC-Hook Title & Non-Linear Story Remix)**: Mine the sharpest conflict/reversal in `agent_brief_clips.json`, craft a **UC-shock viral hook title** (`hook_title`), and write `recap_story_plan.json`, `visual_audio_board.json`, and `clip_plan.json` using a **hook-first non-linear remix** (0–8s explosive cold-open flash-forward → escalation → antagonist reveal → trump-card reversal → payoff; never a flat chronological log) with 2–3 must-keep original dialogue moments in `required_evidence.nodes`.
   2. **Agent Takeover 2 (Punchy Narration Writing)**: Read `agent_brief_narration.json` (post-cut timeline, `protected_audio` windows, real measured `voice_characters_per_second`), and write tight, high-impact `narration.json` without ever overlapping must-keep original dialogue.
+- **漫剧模式 (`--genre manju`)**: The two Agent takeovers above remain mandatory. Use [manju-mode.md](./references/manju-mode.md) to track character emotion evidence, revise the hook and narration for actual story beats, and label each narration segment with a supported local TTS emotion. Cross-episode `story_index.json`, human editorial review, and 剪映 export are opt-in.
+- **Multi-episode ending**: Default to a source-grounded unresolved conflict, a timecoded teaser when next-episode footage exists, and one short spoken follow invitation. If no next-episode evidence exists, frame the uncertainty as a question instead of inventing a preview. Follow the ending rules in [manju-mode.md](./references/manju-mode.md); do not add a fixed corner label.
 - **Local Scripts own (deterministic media, voiceover, stem-aware mixing & 8-track export)**:
   - Title-aligned task directory creation (`<work_root>/<新标题>-解说-<uid8>/`), source SHA/stat locking, automatic `shotcut_vocals.wav` / `shotcut_background.wav` stem discovery, local `timeline_map.json` understanding, and voice speech-rate calibration (`scripts/step1_init.py`).
-  - Strict `clip_plan.json` contract validation, upstream `cut.py` + `shot_review.py` (`<=0.20s` flash-sliver guard), and post-cut narration brief assembly (`scripts/step2_cut.py`).
+  - Strict `clip_plan.json` contract validation, upstream `cut.py` + `shot_review.py` (`<=0.20s` flash-sliver guard), mandatory per-clip portrait framing, and post-cut narration brief assembly (`scripts/step2_cut.py`). Local OpenCV samples each selected clip, anchors a stable 9:16 crop on detected faces (or records a centre fallback when no face is visible), and writes `portrait_framing.json` with every decision. Missing OpenCV blocks the doctor/render instead of silently disabling framing. This stage runs locally without an Agent or model call.
   - Audible-source `validate.py` + triple original-audio handoff guard (`0.001s` tolerance), local `Fun-CosyVoice3` CUDA synthesis (`tts_workers=1`, `short_video_stable`, `zero_shot`, SHA-256 voice lock), **stem-aware audio remix** (intact original BGM + optional `--bgm` music track looped cleanly underneath + original vocals softly ducked to `0.14` during narration and smoothly raised to `1.0` when narration pauses; never brutally muted), `-14 LUFS` loudnorm, title-aligned delivery (`<新标题>-解说.mp4`), and 8-track Chinese Shotcut `.mlt` export (`scripts/step3_render.py`, supports `--bgm <music>` and `--remix-only`).
 
 ## Bundled Curated High-Quality Voices
 
-To guarantee high-quality human narration on any machine without bloating the skill archive, `autocut-recap` bundles **4 AutoCut-verified curated narration voices** (~4.88 MB total) under `voices/` with SHA-256 integrity checks, and automatically merges all additional voices from local `Fun-CosyVoice3/app/voices.yaml` (e.g. `V001`–`V051`):
+To guarantee high-quality human narration on any machine without bloating the skill archive, `autocut-recap` bundles **5 AutoCut-verified curated narration voices** under `voices/` with SHA-256 integrity checks, and automatically merges all additional voices from local `Fun-CosyVoice3/app/voices.yaml` (e.g. `V001`–`V051`):
 
 | Voice ID (prefix accepted) | Role | Preset (locked) | Notes |
 |---|---|---|---|
-| `V027_男32_阴柔男配高闷快_配角_中性` (`V027`) | **Default Male Narration** | `short_video_stable` (`zero_shot`) | Verified in AutoCut v6 production; crisp, stable, zero instruction leakage |
+| `USER_初见玫瑰_参考人声_20261203` (`USER_初见玫瑰`) | **Default Female Narration** | `short_video_stable` (`zero_shot`) | Locked default reference voice (isolated via `vocal_remover`, SHA-256 verified) |
+| `V027_男32_阴柔男配高闷快_配角_中性` (`V027`) | Alternative Male Narration | `short_video_stable` (`zero_shot`) | Verified in AutoCut v6 production; crisp, stable, zero instruction leakage |
 | `V047_女32_低沉旁白低亮慢_辅助_中性` (`V047`) | Deep Female Narration | `short_video_stable` (`zero_shot`) | Ideal for suspense / emotional / twist dramas |
 | `V050_女32_少女旁白高中慢_辅助_中性` (`V050`) | Youthful Female Narration | `short_video_stable` (`zero_shot`) | Ideal for light / urban / romance dramas |
 | `V051_女32_知性旁白中闷中_辅助_中性` (`V051`) | Intellectual Female Narration | `short_video_stable` (`zero_shot`) | Ideal for family / workplace / growth dramas |
@@ -40,7 +39,8 @@ List all bundled + local voices at any time:
 python scripts/list_voices.py
 ```
 
-- **Preset Safety Policy**: Narration is always locked to `short_video_stable` (`zero_shot`, `speed=1.0`, `sentence_gap_ms=160`). Never use `instruct2` / `product_explain` on long narration (>20s) as emotion instructions leak into spoken words.
+- **Preset Safety Policy**: Ordinary narration stays on `short_video_stable` (`zero_shot`, `speed=1.0`, `sentence_gap_ms=160`). In `manju` mode only, a short segment with a local `emotion` label uses Fun-CosyVoice3's existing emotion preset (`instruct2`) with the same voice reference; a `neutral` segment stays on `short_video_stable`. The wrapper rejects emotion segments over 18s. Listen for instruction leakage or changed timbre before accepting an emotional take; never use `product_explain` on long narration.
+  The current `calm_explain` narrator tone is the user-reviewed quick, lightly amused delivery, with `tts_speed=1.13` and short sentence endings. The bundled default reference WAV is `voices/USER_chujian_reference.wav`; its SHA-256 is locked in `voices/catalog.yaml`.
 - **Portability Guarantee**: Even if a target machine's `Fun-CosyVoice3` installation does not have `V027`/`V047`/`V050`/`V051` in its `app/voices.yaml`, `stage_adapter.py` automatically registers the bundled reference WAV + `reference_text` in-memory for the short-lived TTS subprocess.
 
 ## GPU Resource Policy (On-Demand & Immediate Release)
@@ -52,6 +52,7 @@ python scripts/list_voices.py
 Detailed rules and schemas:
 - Complete orchestration & audio-handoff diagram: [workflow-diagram.md](./references/workflow-diagram.md)
 - Agent creative rules for Takeovers 1 & 2: [prompts-and-rules.md](./references/prompts-and-rules.md)
+- Animated-drama writing, character emotion, and local TTS labels: [manju-mode.md](./references/manju-mode.md)
 - Input/output JSON contracts: [json-contracts.md](./references/json-contracts.md)
 
 ---
@@ -107,7 +108,8 @@ python scripts/step1_init.py \
   --work-root "<WORK_ROOT>" \
   [--outputs 001,002] \
   [--target-minutes 12] \
-  [--voice V027] \
+  [--voice USER_初见玫瑰_参考人声_20261203] \
+  [--genre manju] \
   [--title "<OVERRIDE_TITLE>"]
 ```
 
@@ -117,6 +119,7 @@ python scripts/step1_init.py \
 ### Agent Takeover 1: Story Plan, Clip Selection & Must-Keep Original Dialogue
 
 1. Read `agent_brief_clips.json` and [prompts-and-rules.md](./references/prompts-and-rules.md) (§1).
+   For `manju`, read [manju-mode.md](./references/manju-mode.md), check the actual storyboards/footage, and include `hook` plus each selected character emotion and its evidence in the creative files.
 2. Write three files inside `<TASK_DIR>`:
    - `recap_story_plan.json` (`{pov, spine, chapters}`)
    - `visual_audio_board.json` (`{clips, protected_dialogue}`)
@@ -134,7 +137,8 @@ python scripts/step2_cut.py --task "<TASK_PATH>"
 ### Agent Takeover 2: Write Narration Script
 
 1. Read `agent_brief_narration.json` and [prompts-and-rules.md](./references/prompts-and-rules.md) (§2).
-2. Write `<TASK_DIR>/narration.json` — a JSON array of `{start, end, narration, overlaps_speech, pause_after_ms}` in edited timeline seconds.
+   For `manju`, use the `local_emotion_presets` listed in the brief and the writing pass in [manju-mode.md](./references/manju-mode.md).
+2. Write `<TASK_DIR>/narration.json` — a JSON array of `{start, end, narration, overlaps_speech, pause_after_ms}` in edited timeline seconds. `manju` also requires an `emotion` on every segment (`neutral` or a listed local preset), with at least one expressive segment.
 3. Size each narration line using `voice_characters_per_second` (leaving breathing room) and **never overlap any `protected_audio` window** (enforced at `0.001s` tolerance).
 
 ### Step 3: Synthesize Voiceover, Stem-Aware BGM/Vocal Remix & Export 8-Track Shotcut MLT
@@ -145,6 +149,7 @@ python scripts/step3_render.py --task "<TASK_PATH>" [--bgm "<INSTRUMENTAL_BGM_MP
 
 - By default (`recap.audio_mix.mode: stem_duck`), `step3_render.py` keeps original BGM (`shotcut_background.wav`) intact throughout, loops optional `--bgm` instrumental music smoothly underneath, and softly ducks original vocals (`shotcut_vocals.wav`) to `0.14` during narration while raising them back to `1.0` whenever narration pauses (`0.20s` smooth fade).
 - Pass `--remix-only` after tweaking `configs/default.yaml` gains or switching `--bgm` to re-mix in seconds without re-running TTS.
+- Optional modules: `--editorial-review` creates a pending human review sheet; fill every check and run `python scripts/editorial_review.py --manifest "<recap_delivery_manifest.json>"` to close it. `--export-jianying` exports an editable draft through the bundled exporter; `--jianying-no-bundle-media` leaves source paths external. Both are off by default and are not required for a finished automatic recap.
 
 ### Verification Checklist
 
@@ -152,4 +157,6 @@ Before reporting completion to the user, verify `recap_delivery_manifest.json`:
 1. `video.path` (`<新标题>-解说.mp4`) exists with valid `sha256` and `duration_sec > 0`.
 2. `voice.voice_id` and `voice.preset == "short_video_stable"` match the chosen voice with verified `reference_sha256`.
 3. `files.audible_source_evidence_json` and `files.final_qc_json` exist.
+   Confirm the task's `portrait_framing.json` has one recorded crop decision per validated clip. A `center_no_face` decision is an explicit fallback, not a claim that a subject was tracked.
 4. `files.shotcut_mlt` (`<新标题>-解说.mlt`) exists (unless `--skip-shotcut`) with all 8 Chinese tracks (`解说画面`, `原片声音`, `解说旁白`, `旁白字幕`, `原声字幕`, `辅助字幕`, `辅助声音`, `备用声音`).
+5. For `manju`, confirm `narration_performance.expressive_segments > 0`, every `tts_meta.json` segment keeps its authored `emotion`, and listen to expressive takes for instruction leakage, changed voice color and fit against the actual picture. Review the hook, character emotion evidence, story continuity and humor against source frames/dialogue before calling the creative quality complete.

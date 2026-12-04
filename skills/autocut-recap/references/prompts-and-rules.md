@@ -6,6 +6,8 @@ The host Agent directly owns both creative stages (zero external LLM API keys).
 
 Read `agent_brief_clips.json` carefully before writing `recap_story_plan.json`, `visual_audio_board.json`, and `clip_plan.json`.
 
+For `genre: manju`, apply [manju-mode.md](./manju-mode.md) in both takeovers. Its grounded character-emotion analysis and narration revision take priority over the generic fixed cold-open shape below when the source calls for a different opening.
+
 1. **UC-Shock Viral Title First (`hook_title`)**:
    - **Never summarize chronologically like a boring log.** First mine the single sharpest contradiction, betrayal, reversal, or emotional slap in `sources[].cues` and craft a punchy **UC-shock style Chinese hook title** (strong contrast, concrete numbers/stakes, cliffhanger curiosity — grounded 100% in real dialogue facts, zero fabricated plot).
    - Example: `苦熬一年只分三万六，一万七还是自己垫的！年夜饭上嫂子当众掀桌，亮出底牌全家瞬间傻眼`
@@ -37,3 +39,5 @@ Read `agent_brief_narration.json` (especially `voice_characters_per_second`, `gr
    - Concrete, vivid Chinese storytelling grounded in the visual/dialogue facts.
    - Avoid repeating the opening phrase of the previous segment; maintain narrative momentum across `groups[]`.
    - Set `overlaps_speech: false` when speaking over muted/non-protected source regions, and `pause_after_ms` (typically `160`–`300`) for natural phrasing.
+   - For `manju`, write and revise the hook and each beat for the selected POV, **lock a single baseline narrator `emotion` across the whole video** (recommended: `calm_explain` throughout, never switching mood every sentence or bouncing between `neutral` (`zero_shot`) and multiple `instruct2` presets; at most 1–2 restrained shifts only on major turning points), and keep character emotion in the visual/audio board with its source evidence. Size narration tightly to the chosen mode's real speaking speed with short `100–250ms` inter-segment pauses so lines flow briskly and continuously without multi-second dead gaps. Never place acting directions inside the spoken `narration` string.
+   - End multi-episode recaps with a real unresolved plot question, a brief next-episode teaser only when the next footage/dialogue is available and timecoded, and one natural follow invitation. When next-episode evidence is unavailable, ask what happens next without claiming a preview. Preserve original dialogue handoffs and fit all three beats to the measured voice duration.

@@ -15,6 +15,7 @@ from media import (
     _probe_video_format,
 )
 from sentence_gate import _continuous_source_join
+from portrait_framing import framing_for_clips
 
 
 def _audio_segment_filter(
@@ -176,28 +177,15 @@ def build_edited_source_video(input_video, validated_plan, work_dir, output_path
         [format_by_input[path] for path in source_paths],
         rgb_converted_per_clip=len(source_paths) > 1,
     )
+    framing_clips = [dict(clip, source_path=clip.get("source_path", str(input_video)))
+                     for clip in clips]
+    framing_filters = framing_for_clips(
+        framing_clips, geometry_qc["width"], geometry_qc["height"], work_dir
+    )
     parts = []
     concat_inputs = []
     extra_inputs = []
-    vnorm_by_input = {}
-    if len(source_paths) > 1:
-        # Distinct sources almost always differ in resolution/SAR/fps/pixel-format (and
-        # some may lack audio), which the bare concat filter rejects. Normalize every video
-        # segment to one canvas and give every clip an audio segment (real or synthesized
-        # silence) so concat always succeeds with a continuous track and no source's audio
-        # is dropped just because a sibling source is silent.
-        canvas_w, canvas_h = geometry_qc["width"], geometry_qc["height"]
-        vnorm = (
-            f"scale={canvas_w}:{canvas_h}:force_original_aspect_ratio=decrease,"
-            f"pad={canvas_w}:{canvas_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
-        )
-        # Each clip becomes yuv420p in the shared colour space and range here, before the
-        # shared tags are stamped; left to `format=yuv420p` alone, ffmpeg picks the matrix
-        # (BT.601 for RGB) while the file is labelled with the shared tags.
-        vnorm_by_input = {
-            path: vnorm + _clip_color_filter(fmt, color_tags)
-            for path, fmt in format_by_input.items()
-        }
+    # Every clip now receives its own portrait crop and common canvas before concat.
     has_audio = len(source_paths) > 1 or all(audio_by_input.values())
     total_frames = 0
     end = None
@@ -215,7 +203,11 @@ def build_edited_source_video(input_video, validated_plan, work_dir, output_path
         end = start + dur
         parts.append(_video_segment_filter(
             f"[{input_idx}:v]", f"[v{idx}]", start, end, frames, out_rate,
-            source_rates.get(clip_source), vnorm_by_input.get(clip_source, ""),
+            source_rates.get(clip_source),
+            framing_filters[clip_pos] + (
+                _clip_color_filter(format_by_input[clip_source], color_tags)
+                if len(source_paths) > 1 else ""
+            ),
         ))
         concat_inputs.append(f"[v{idx}]")
         if not has_audio:

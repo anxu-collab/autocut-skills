@@ -10,7 +10,7 @@ from lib.runtime import SKILL_ROOT, VOICES_DIR, sha256
 
 BUNDLED_CATALOG_PATH = VOICES_DIR / "catalog.yaml"
 SAFE_NARRATION_PRESET = "short_video_stable"
-DEFAULT_VOICE_ID = "V027_男32_阴柔男配高闷快_配角_中性"
+DEFAULT_VOICE_ID = "USER_初见玫瑰_参考人声_20261203"
 
 
 def load_bundled_catalog() -> Dict[str, Any]:
@@ -90,8 +90,9 @@ def resolve_voice(
     cosyvoice_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Resolve a voice by exact ID or unique prefix (e.g. 'V027' -> full V027 ID) and verify reference WAV."""
+    bundled_default = load_bundled_catalog().get("default_voice_id") or DEFAULT_VOICE_ID
     catalog = merged_voice_catalog(cosyvoice_root)
-    query = (voice_query or "").strip() or DEFAULT_VOICE_ID
+    query = (voice_query or "").strip() or bundled_default
     if query in catalog:
         chosen_id = query
     else:

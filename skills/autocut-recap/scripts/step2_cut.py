@@ -19,6 +19,7 @@ from lib.recap_core import (
     validate_clip_plan,
 )
 from lib.runtime import load_config, print_json_result, read_json
+from lib.manju import validate_manju_plan, validate_story_index
 
 
 def main(argv=None) -> int:
@@ -34,6 +35,10 @@ def main(argv=None) -> int:
     data = load_task(task_path)
     work_dir = task_path.parent
 
+    if data.get("genre") == "manju":
+        validate_manju_plan(work_dir)
+        validate_story_index(work_dir)
+
     # Enforce strict clip_plan contract (source_id + non-empty required_evidence.nodes audio)
     validate_clip_plan(work_dir)
 
@@ -46,6 +51,9 @@ def main(argv=None) -> int:
     validated = read_json(work_dir / "clip_plan_validated.json")
     if not validated:
         raise RuntimeError(f"上游粗剪未产出 clip_plan_validated.json：{work_dir}")
+    framing = read_json(work_dir / "portrait_framing.json")
+    if not framing or len(framing.get("decisions") or []) != len(validated.get("clips") or []):
+        raise RuntimeError("逐镜头竖屏构图记录缺失或片段数不一致，不能继续写旁白")
     orig_windows = protected_audio(validated)
     if not orig_windows:
         raise RuntimeError("clip_plan_validated.json 中未保留任何必保原声窗口（required_evidence.nodes）")
@@ -57,6 +65,7 @@ def main(argv=None) -> int:
         "status": "needs_agent_narration",
         "step": "step2_cut",
         "title": data["title"],
+        "genre": data.get("genre", "short_drama"),
         "task_dir": str(work_dir),
         "task_path": str(task_path),
         "edited_duration_sec": float(validated.get("total_duration") or 0),

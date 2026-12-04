@@ -15,18 +15,19 @@ Written by `step1_init.py` inside `<work_root>/<新标题>-解说-<uid8>/`:
 ```json
 {
   "schema": "autocut_recap_task_v1",
+  "genre": "short_drama",
   "title": "红英的卤味摊",
   "sources": [{"path": "...", "size": 123456, "mtime_ns": 1700000000}],
   "timeline_maps": {"<video_abs_path>": "<timeline_map_abs_path>"},
   "target_minutes": 12.0,
-  "voice": "V027_男32_阴柔男配高闷快_配角_中性",
+  "voice": "USER_初见玫瑰_参考人声_20261203",
   "voice_binding": {
     "provider": "Fun-CosyVoice3",
-    "voice_id": "V027_男32_阴柔男配高闷快_配角_中性",
+    "voice_id": "USER_初见玫瑰_参考人声_20261203",
     "preset": "short_video_stable",
     "mode": "zero_shot",
     "reference_audio": "...",
-    "reference_sha256": "55927a8d...",
+    "reference_sha256": "eab49823...",
     "reference_text": "..."
   },
   "ffmpeg": "ffmpeg",
@@ -35,6 +36,8 @@ Written by `step1_init.py` inside `<work_root>/<新标题>-解说-<uid8>/`:
 ```
 
 ## 3. Agent Takeover 1 Outputs
+
+With `--genre manju`, `recap_story_plan.json` also requires `hook`; every `visual_audio_board.json.clips[]` needs `character_emotion` and `emotion_evidence`. These record source-character emotion, separate from narrator voice performance. Optional `story_index.json` has `schema: autocut_recap_story_index_v1`, `characters[].{name,aliases,evidence[]}` and `beats[].{source_id,start,end,summary,kind}`; each evidence span uses a real `source_id` and SOURCE timeline seconds.
 
 - `recap_story_plan.json`:
   ```json
@@ -83,6 +86,8 @@ JSON array of narration segments in **edited timeline seconds**:
 ]
 ```
 
+With `--genre manju`, every segment also has `emotion` (`neutral` or one of `agent_brief_narration.json.local_emotion_presets`), and at least one segment uses an expressive local preset. An expressive segment may occupy at most 18 seconds. `emotion` is metadata, never text inside `narration`.
+
 ## 5. Final Output: `recap_delivery_manifest.json` (`schema: autocut_recap_delivery_v1`)
 
 Written by `step3_render.py` into `<delivery_dir>/recap_delivery_manifest.json`:
@@ -90,4 +95,5 @@ Written by `step3_render.py` into `<delivery_dir>/recap_delivery_manifest.json`:
 - `voice`: Locked `Fun-CosyVoice3` voice binding (`voice_id`, `preset`, `reference_sha256`)
 - `video`: `{path, sha256, size_bytes, duration_sec, canvas}`
 - `files`: Paths to `task_json`, `clip_plan_validated_json`, `narration_json`, `timeline_json`, `final_qc_json`, `audible_source_evidence_json`, `shotcut_mlt`
+- Additional paths when present: `story_index_json`, `narration_wav`, `subtitle_srt`, `subtitle_ass`, optional `editorial_review_json` and `jianying_draft`. The latter two are opt-in and never required for automatic recap MP4 delivery.
 - `final_qc`: Upstream QC verification summary

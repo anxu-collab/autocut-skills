@@ -17,6 +17,7 @@ from lib.runtime import (
     SKILL_ROOT,
     VENDOR_RECAP_DIR,
     atomic_write_json,
+    discover_cosyvoice_root,
     now_iso,
     read_json,
     require_gpu_ready,
@@ -146,7 +147,10 @@ def create_task(
     voice: str,
     cfg: Dict[str, Any],
     title_override: str = "",
+    genre: str = "short_drama",
 ) -> Path:
+    if genre not in {"short_drama", "manju"}:
+        raise ValueError(f"不支持的解说题材：{genre}")
     minutes = float(target_minutes)
     if not math.isfinite(minutes) or minutes <= 0:
         raise ValueError("目标时长必须大于 0 分钟")
@@ -155,12 +159,13 @@ def create_task(
     fallback_stem = Path(sources_info["media"][0]).parent.name if sources_info.get("media") else "recap"
     task_dir = make_task_dir(work_root, title, fallback_stem=fallback_stem)
 
-    cosy_root = Path(cfg["recap"]["cosyvoice_root"]) if cfg["recap"].get("cosyvoice_root") else None
+    cosy_root = discover_cosyvoice_root(str(cfg["recap"].get("cosyvoice_root") or ""))
     voice_binding = resolve_voice(voice or cfg["recap"].get("default_voice", DEFAULT_VOICE_ID), cosy_root)
 
     task_path = task_dir / "autocut_task.json"
     payload = {
         "schema": "autocut_recap_task_v1",
+        "genre": genre,
         "created_at": now_iso(),
         "title": title or sanitize_title_dirname(fallback_stem) or "短剧解说",
         "series_code": sources_info.get("series_code") or "",
@@ -178,6 +183,9 @@ def create_task(
         "cosyvoice_root": cfg["recap"].get("cosyvoice_root") or "",
         "tts_python": cfg["recap"].get("tts_python") or "",
         "numba_cache_dir": cfg["recap"].get("numba_cache_dir") or "",
+        "tts_seed": cfg["recap"].get("tts_seed"),
+        "tts_speed": cfg["recap"].get("tts_speed"),
+        "tts_sentence_gap_ms": cfg["recap"].get("tts_sentence_gap_ms"),
     }
     atomic_write_json(task_path, payload)
     return task_path
@@ -215,6 +223,7 @@ def task_environment(task_path: Path, data: Optional[Dict[str, Any]] = None) -> 
         "AUTOCUT_RECAP_TASK": str(tpath),
         "AUTOCUT_RECAP_STAGE_ADAPTER": str(ADAPTER_PATH),
         "AUTOCUT_RECAP_SKILL_ROOT": str(SKILL_ROOT),
+        "PYTHONNOUSERSITE": "1",
         "TTS_PROVIDER": "index-tts",
         "ZONE_DUCKING_VOLUME": "0",
         "SPEECH_DUCKING_VOLUME": "0",
@@ -256,7 +265,10 @@ def run_upstream_skill(
     )
     if output_dir is not None:
         args += ["--output-dir", str(Path(output_dir).resolve())]
-    run_isolated(args, cwd=SKILL_ROOT, env=task_environment(tpath, data), timeout=timeout, check=True)
+    env = task_environment(tpath, data)
+    # Host Python may hold PyYAML/Pillow in user site-packages; recap_runtime.py re-applies PYTHONNOUSERSITE=1 for voiceover.py.
+    env.pop("PYTHONNOUSERSITE", None)
+    run_isolated(args, cwd=SKILL_ROOT, env=env, timeout=timeout, check=True)
 
 
 def calibrate_voice(task_path: Path, cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -438,6 +450,7 @@ def build_clip_brief(work_dir: Path) -> Path:
         sources_brief.append({
             "source_id": src["source_id"],
             "source_path": src["source_path"],
+            "storyboard_json": str((folder / "storyboard" / "source_storyboard.json").resolve()) if (folder / "storyboard" / "source_storyboard.json").is_file() else None,
             "cue_count": len(cues),
             "cues": cues,
             "safe_quiet_windows": [
@@ -453,6 +466,7 @@ def build_clip_brief(work_dir: Path) -> Path:
     target_sec = float(task.get("target_minutes", 12.0)) * 60.0
     brief = {
         "schema": "autocut_recap_clip_brief_v1",
+        "genre": task.get("genre", "short_drama"),
         "title": task.get("title", ""),
         "task_dir": str(work),
         "target_duration_sec": round(target_sec, 2),
@@ -468,6 +482,13 @@ def build_clip_brief(work_dir: Path) -> Path:
         },
         "sources": sources_brief,
     }
+    if task.get("genre") == "manju":
+        brief["creative_requirements"] = [
+            "查看实际故事板/原视频；本地 vlm_analysis.json 只是镜头索引",
+            "在 recap_story_plan.json 写有证据的 hook、主线因果与叙述视角",
+            "在 visual_audio_board.json 为入选片段写 character_emotion 与 emotion_evidence",
+            "保留关键原声台词，笑点来自原片行为或真实反差",
+        ]
     brief_path = work / "agent_brief_clips.json"
     atomic_write_json(brief_path, brief)
     return brief_path
@@ -520,16 +541,38 @@ def build_narration_brief(work_dir: Path, group_window_sec: float = 90.0) -> Pat
 
     brief = {
         "schema": "autocut_recap_narration_brief_v1",
+        "genre": task.get("genre", "short_drama"),
         "title": task.get("title", ""),
         "task_dir": str(work),
         "total_duration_sec": float(plan.get("total_duration") or 0),
         "voice_characters_per_second": voice_sample.get("characters_per_second"),
         "story": read_json(work / "recap_story_plan.json") or {},
+        "story_index": read_json(work / "story_index.json") or None,
         "board": read_json(work / "visual_audio_board.json") or {},
         "all_protected_audio": original,
         "groups": groups,
         "expected_output": str(work / "narration.json"),
     }
+    if task.get("genre") == "manju":
+        from lib.manju import emotion_preset_info
+        configured_cosy = str(task.get("cosyvoice_root") or "").strip()
+        explicit_cosy = Path(configured_cosy).expanduser() if configured_cosy else None
+        if explicit_cosy and (explicit_cosy / "app" / "emotion_presets.yaml").is_file():
+            cosy_root = explicit_cosy
+        else:
+            cosy_root = discover_cosyvoice_root(configured_cosy)
+        if cosy_root is None:
+            raise RuntimeError("漫剧模式生成旁白简报需要本地 Fun-CosyVoice3 引擎")
+        emotions, _ = emotion_preset_info(cosy_root)
+        brief["local_emotion_presets"] = ["neutral", *sorted(emotions)]
+        brief["local_emotion_note"] = "本封装的 Fun-CosyVoice3 适配器支持短段 emotion；上游通用 index-tts 提示不适用于本地漫剧模式。"
+        brief["creative_requirements"] = [
+            "按剪后画面写有故事推进的旁白，不逐镜复述、不重复必保原声台词",
+            "先核人物称呼、事件和伏笔兑现，再删空话、重复句式并调整笑点与停顿",
+            "区分原片人物情绪与解说员 emotion；严肃片段不硬加吐槽",
+            "全片锁死单一主底色 emotion（默认推荐全片统一 calm_explain），严禁逐句换情绪或高频在 neutral(zero_shot) 与多种 instruct2 间横跳；仅在不可替代的高潮转折处允许至多 1–2 次轻量切换",
+            "按所选底色模式的真实语速写足连贯词句，保持相对偏快节奏，段间仅留 100–250ms 呼吸间隔，不留无声大空档；单段不超过18秒",
+        ]
     brief_path = work / "agent_brief_narration.json"
     atomic_write_json(brief_path, brief)
     return brief_path

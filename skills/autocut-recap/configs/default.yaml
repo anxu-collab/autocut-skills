@@ -9,13 +9,17 @@ env:
 
 recap:
   target_minutes: 12.0
-  # Default curated voice (verified in AutoCut v6 production: zero_shot, stable, zero instruction leakage).
-  default_voice: V027_男32_阴柔男配高闷快_配角_中性
+  # Default curated voice (locked user-approved female narration reference).
+  default_voice: USER_初见玫瑰_参考人声_20261203
   default_preset: short_video_stable
   # Local Fun-CosyVoice3 engine discovery (auto-probed if empty, or set via AUTOCUT_COSYVOICE_ROOT / local.yaml).
   cosyvoice_root: ""
   tts_python: ""
   numba_cache_dir: ""
+  # Lock TTS seed / slightly brisk narration speed / tight intra-segment sentence gap for steady continuous delivery.
+  tts_seed: 2026
+  tts_speed: 1.13
+  tts_sentence_gap_ms: 100
   calibration_text: "顾客已经在门口等着了，后厨还有两箱货没有清点。她把今天接下来的订单排了个顺序，转身就去找人核对。"
   narration_group_window_sec: 90.0
   handoff_tolerance_sec: 0.001

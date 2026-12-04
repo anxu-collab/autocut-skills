@@ -38,7 +38,8 @@ def main(argv=None) -> int:
     parser.add_argument("--end", type=int, default=None, help="Optional end story number when using --media-dir")
     parser.add_argument("--title", default="", help="Optional explicit series title override (defaults to manifest series.title)")
     parser.add_argument("--target-minutes", type=float, default=None, help="Target recap duration in minutes (default: 12.0)")
-    parser.add_argument("--voice", default="", help="Voice ID or unique prefix (default: V027_男32_阴柔男配高闷快_配角_中性)")
+    parser.add_argument("--voice", default="", help="Voice ID or unique prefix (default: USER_初见玫瑰_参考人声_20261203)")
+    parser.add_argument("--genre", choices=["short_drama", "manju"], default=None, help="Optional animated-drama creative mode; default short_drama")
     parser.add_argument("--skip-calibrate", action="store_true", help="Skip voice speech-rate calibration in Step 1")
     parser.add_argument("--config", default=None)
     args = parser.parse_args(argv)
@@ -48,6 +49,8 @@ def main(argv=None) -> int:
     if args.task:
         task_path = Path(args.task).expanduser().resolve()
         data = load_task(task_path)
+        if args.genre and args.genre != data.get("genre", "short_drama"):
+            raise ValueError("续跑不能切换题材模式，请创建新任务")
     else:
         if not args.work_root:
             parser.error("--work-root is required when creating a new task")
@@ -69,6 +72,7 @@ def main(argv=None) -> int:
             voice=args.voice or str(cfg["recap"].get("default_voice", "")),
             cfg=cfg,
             title_override=args.title,
+            genre=args.genre or "short_drama",
         )
         data = load_task(task_path)
 
@@ -96,6 +100,7 @@ def main(argv=None) -> int:
         "status": "needs_agent_clip_plan",
         "step": "step1_init",
         "title": data["title"],
+        "genre": data.get("genre", "short_drama"),
         "task_dir": str(work_dir),
         "task_path": str(task_path),
         "source_count": len(data["sources"]),
