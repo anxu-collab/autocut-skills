@@ -30,13 +30,14 @@ from lib.voice_catalog import resolve_voice
 from lib.emotion_bridge import install_local_emotion_bridge
 from lib.manju import emotion_preset_info
 
-# Keep the selected emotion, but make the common calm narration sound like spoken
-# storytelling instead of a soft, breathy performance. This only overrides the
-# local instruct2 instruction for calm_explain; no timing or emotion labels change.
+# Keep the selected emotion while using the user's approved quick, playful
+# storyteller delivery. Only the local calm_explain instruction changes; timing
+# and emotion labels remain under the authored narration contract.
 CALM_NARRATOR_TONE = (
-    "像朋友刚看到一段抓马剧情，忍不住快速讲给人听，声音轻快、有精神。"
-    "整体说话偏快，句子连贯往前走；离谱反差轻轻调侃，重点词点一下就走。"
-    "语调起伏短而自然，尾字利落收住，不拉长音，保持同一音色。"
+    "像机灵的朋友发现剧情里一段离谱反差，忍不住讲给熟人听。"
+    "整体说话偏快，声音明亮灵巧，带一点藏不住的调皮劲儿。"
+    "说到真实反差时轻轻上扬，短促点出吐槽词，随即收住。"
+    "句子连贯，尾字干脆，不叹气、不拖音，也不端着讲解。"
 )
 
 

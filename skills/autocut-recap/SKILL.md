@@ -40,7 +40,7 @@ python scripts/list_voices.py
 ```
 
 - **Preset Safety Policy**: Ordinary narration stays on `short_video_stable` (`zero_shot`, `speed=1.0`, `sentence_gap_ms=160`). In `manju` mode only, a short segment with a local `emotion` label uses Fun-CosyVoice3's existing emotion preset (`instruct2`) with the same voice reference; a `neutral` segment stays on `short_video_stable`. The wrapper rejects emotion segments over 18s. Listen for instruction leakage or changed timbre before accepting an emotional take; never use `product_explain` on long narration.
-  The current `calm_explain` narrator tone is the user-reviewed quick, lightly amused delivery, with `tts_speed=1.13` and short sentence endings. The bundled default reference WAV is `voices/USER_chujian_reference.wav`; its SHA-256 is locked in `voices/catalog.yaml`.
+  The current `calm_explain` narrator tone is the user-reviewed quick, bright, mischievous delivery: lift briefly on a source-grounded contrast, pop a short teasing word, then end cleanly without a sigh or drawn-out tail. Keep `tts_speed=1.13`. The bundled default reference WAV is `voices/USER_chujian_reference.wav`; its SHA-256 is locked in `voices/catalog.yaml`.
 - **Portability Guarantee**: Even if a target machine's `Fun-CosyVoice3` installation does not have `V027`/`V047`/`V050`/`V051` in its `app/voices.yaml`, `stage_adapter.py` automatically registers the bundled reference WAV + `reference_text` in-memory for the short-lived TTS subprocess.
 
 ## GPU Resource Policy (On-Demand & Immediate Release)
