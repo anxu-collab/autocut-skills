@@ -40,10 +40,11 @@ def test_manju_plan_requires_creative_outputs(tmp_path):
 
     with pytest.raises(ValueError, match="recap_story_plan.json"):
         validate_manju_plan(tmp_path)
-    (tmp_path / "recap_story_plan.json").write_text(json.dumps({"pov": "第三人称", "hook": "她认出失散的哥哥，却先听见他要抓自己", "spine": "兄妹误会后和解", "chapters": ["误会", "和解"]}), encoding="utf-8")
+    (tmp_path / "recap_story_plan.json").write_text(json.dumps({"pov": "第三人称", "hook": "她认出失散的哥哥，却先听见他要抓自己", "spine": "兄妹误会后和解", "chapters": ["误会", "和解"], "narrative_beats": [{"id": f"n{i}", "role": role, "summary": role, "index_beat_ids": ["b1"]} for i, role in enumerate(("hook", "setup", "turn", "payoff"))]}), encoding="utf-8")
+    (tmp_path / "story_index.json").write_text(json.dumps({"beats": [{"id": "b1"}]}), encoding="utf-8")
     with pytest.raises(ValueError, match="visual_audio_board.json"):
         validate_manju_plan(tmp_path)
-    (tmp_path / "visual_audio_board.json").write_text(json.dumps({"clips": [{"source_id": "S01", "reason": "兄妹争执", "character_emotion": "惊讶", "emotion_evidence": "她后退并停住"}]}), encoding="utf-8")
+    (tmp_path / "visual_audio_board.json").write_text(json.dumps({"clips": [{"source_id": "S01", "reason": "兄妹争执", "character_emotion": "惊讶", "emotion_evidence": "她后退并停住", "narrative_beat_id": "n1"}]}), encoding="utf-8")
     validate_manju_plan(tmp_path)
 
 
@@ -58,8 +59,8 @@ def test_required_story_index_checks_coverage_evidence_and_character_aliases(tmp
         "schema": "autocut_recap_story_index_v1",
         "characters": [{"name": "阿月", "aliases": ["小月"], "evidence": [{"source_id": "S01", "start": 1, "end": 3}]}],
         "beats": [
-            {"source_id": "S01", "start": 1, "end": 3, "summary": "阿月寻找哥哥", "kind": "setup"},
-            {"source_id": "S02", "start": 4, "end": 8, "summary": "兄妹重逢", "kind": "reversal"},
+            {"id": "b1", "source_id": "S01", "start": 1, "end": 3, "summary": "阿月寻找哥哥", "kind": "setup"},
+            {"id": "b2", "source_id": "S02", "start": 4, "end": 8, "summary": "兄妹重逢", "kind": "reversal"},
         ],
     }
     atomic_write_json(tmp_path / "story_index.json", index)
@@ -92,6 +93,26 @@ def test_manju_edit_plan_rejects_unedited_runs_and_sparse_cuts():
     with pytest.raises(ValueError, match="选镜过疏"):
         validate_manju_edit_plan({"clips": [clip("S01", 0, 10), clip("S02", 0, 10)]})
     validate_manju_edit_plan({"clips": [clip("S01", 0, 7), clip("S02", 10, 17), clip("S01", 30, 37)]})
+
+
+def test_manju_narrative_mapping_and_voiceover_coverage(tmp_path):
+    from lib.manju import validate_manju_edit_plan, validate_manju_narration, validate_manju_voiceover_coverage
+    from lib.runtime import atomic_write_json
+
+    plan = {"clips": [{"source_id": "S01", "start": i * 8, "end": i * 8 + 7,
+                       "reason": "推进冲突", "narrative_beat_id": "n1"} for i in range(3)]}
+    validate_manju_edit_plan(plan, narrative_beat_ids={"n1"})
+    plan["clips"][0]["narrative_beat_id"] = "unknown"
+    with pytest.raises(ValueError, match="重组剧情节点"):
+        validate_manju_edit_plan(plan, narrative_beat_ids={"n1"})
+    line = {"start": 0, "end": 5, "narration": "反转来了。", "emotion": "calm_explain"}
+    with pytest.raises(ValueError, match="重组剧情节点"):
+        validate_manju_narration([line], available_emotions={"calm_explain"}, narrative_beat_ids={"n1"})
+    atomic_write_json(tmp_path / "tts_meta.json", {"segments": [{"audio_duration": 100}]})
+    with pytest.raises(ValueError, match="至少 60%"):
+        validate_manju_voiceover_coverage(tmp_path, 195)
+    atomic_write_json(tmp_path / "tts_meta.json", {"segments": [{"audio_duration": 120}]})
+    assert validate_manju_voiceover_coverage(tmp_path, 195) > 0.60
 
 
 def test_optional_editorial_review_stays_pending_until_checked(tmp_path):

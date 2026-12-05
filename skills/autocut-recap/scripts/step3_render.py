@@ -30,7 +30,7 @@ from lib.runtime import (
 )
 from lib.shotcut_recap import export_shotcut
 from lib.stem_mix import remix_with_intact_bgm_and_ducked_vocals
-from lib.manju import emotion_preset_info, prepare_editorial_review, validate_manju_edit_plan, validate_manju_narration, validate_manju_output_seconds, validate_manju_target_minutes, validate_manju_tts_output, validate_story_index
+from lib.manju import emotion_preset_info, prepare_editorial_review, validate_manju_edit_plan, validate_manju_narration, validate_manju_output_seconds, validate_manju_plan, validate_manju_target_minutes, validate_manju_tts_output, validate_manju_voiceover_coverage, validate_story_index
 from lib.optional_exports import export_jianying
 
 
@@ -70,8 +70,11 @@ def main(argv=None) -> int:
     if data.get("genre") == "manju":
         validate_manju_target_minutes(data["target_minutes"])
         authored_plan = read_json(work_dir / "clip_plan.json")
-        validate_manju_edit_plan(authored_plan)
         validate_story_index(work_dir, selected_source_ids={c["source_id"] for c in authored_plan["clips"]})
+        validate_manju_plan(work_dir)
+        story = read_json(work_dir / "recap_story_plan.json")
+        narrative_beat_ids = {b["id"] for b in story["narrative_beats"]}
+        validate_manju_edit_plan(authored_plan, narrative_beat_ids=narrative_beat_ids)
 
     narration = read_json(narration_path)
     if not isinstance(narration, list) or not narration:
@@ -84,7 +87,7 @@ def main(argv=None) -> int:
         if cosy_root is None:
             raise RuntimeError("漫剧情绪配音需要本地 Fun-CosyVoice3 引擎")
         available_emotions, emotion_preset_sha = emotion_preset_info(cosy_root)
-        expressive_count = validate_manju_narration(narration, available_emotions=available_emotions)
+        expressive_count = validate_manju_narration(narration, available_emotions=available_emotions, narrative_beat_ids=narrative_beat_ids)
     tol = float((cfg.get("recap") or {}).get("handoff_tolerance_sec", 0.001))
     validate_original_handoffs(narration, protected_audio(plan_validated), tolerance_sec=tol)
 
@@ -103,6 +106,7 @@ def main(argv=None) -> int:
         raise RuntimeError("漫剧模式必须生成非空的 narration.wav 配音音频")
     if data.get("genre") == "manju":
         validate_manju_tts_output(work_dir, narration, emotion_presets_sha256=emotion_preset_sha or "")
+        validate_manju_voiceover_coverage(work_dir, float(plan_validated.get("total_duration") or 0))
 
     delivery_dir = (
         Path(args.delivery_dir).expanduser().resolve()

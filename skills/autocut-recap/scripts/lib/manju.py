@@ -34,6 +34,16 @@ def validate_manju_output_seconds(seconds: float) -> None:
         raise ValueError("漫剧解说实际剪辑时长必须在 3:00–3:30 之间")
 
 
+def validate_manju_voiceover_coverage(work_dir: Path, total_seconds: float) -> float:
+    """Require the delivered story to be led by synthesized narration."""
+    meta = read_json(Path(work_dir) / "tts_meta.json") or {}
+    voiced = sum(float(s.get("audio_duration") or 0) for s in meta.get("segments") or [] if isinstance(s, dict))
+    coverage = voiced / float(total_seconds) if total_seconds else 0.0
+    if coverage < 0.60:
+        raise ValueError(f"漫剧旁白仅占 {coverage:.1%}，解说应主导成片（至少 60%）")
+    return coverage
+
+
 def validate_manju_plan(work_dir: Path) -> None:
     """Require both existing creative handoff files before cutting a manju task."""
     root = Path(work_dir)
@@ -42,13 +52,35 @@ def validate_manju_plan(work_dir: Path) -> None:
         raise ValueError("漫剧模式需要 recap_story_plan.json 的 pov、hook、spine 和 chapters")
     if not isinstance(story["chapters"], list) or not all(isinstance(x, str) and x.strip() for x in story["chapters"]):
         raise ValueError("recap_story_plan.json 的 chapters 必须是非空章节列表")
+    indexed = read_json(root / "story_index.json") or {}
+    indexed_ids = {b.get("id") for b in indexed.get("beats") or [] if isinstance(b, dict)}
+    narrative = story.get("narrative_beats")
+    if not isinstance(narrative, list) or len(narrative) < 4:
+        raise ValueError("recap_story_plan.json 至少需要 4 个 narrative_beats 重组剧情")
+    plan_ids: set[str] = set()
+    roles: set[str] = set()
+    for i, beat in enumerate(narrative, 1):
+        if not isinstance(beat, dict) or not all(isinstance(beat.get(k), str) and beat[k].strip()
+                                                  for k in ("id", "role", "summary")):
+            raise ValueError(f"narrative_beats 第 {i} 段缺少 id、role 或 summary")
+        if beat["id"] in plan_ids:
+            raise ValueError(f"narrative_beats 重复 id：{beat['id']}")
+        refs = beat.get("index_beat_ids")
+        if not isinstance(refs, list) or not refs or any(r not in indexed_ids for r in refs):
+            raise ValueError(f"narrative_beats 第 {i} 段未引用有效的跨集剧情节点")
+        plan_ids.add(beat["id"])
+        roles.add(beat["role"])
+    if not {"hook", "turn"}.issubset(roles) or not roles.intersection({"payoff", "cliffhanger"}):
+        raise ValueError("重组剧情需要钩子、局势转折和兑现或悬念结尾")
     board = read_json(root / "visual_audio_board.json")
     if not isinstance(board, dict) or not isinstance(board.get("clips"), list) or not board["clips"]:
         raise ValueError("漫剧模式需要包含 clips 的 visual_audio_board.json")
     for i, clip in enumerate(board["clips"], 1):
         if not isinstance(clip, dict) or any(not isinstance(clip.get(k), str) or not clip[k].strip()
-                                             for k in ("source_id", "reason", "character_emotion", "emotion_evidence")):
-            raise ValueError(f"visual_audio_board.json 第 {i} 段需要 source_id、reason、character_emotion 和 emotion_evidence")
+                                             for k in ("source_id", "reason", "character_emotion", "emotion_evidence", "narrative_beat_id")):
+            raise ValueError(f"visual_audio_board.json 第 {i} 段需要 source_id、reason、character_emotion、emotion_evidence 和 narrative_beat_id")
+        if clip["narrative_beat_id"] not in plan_ids:
+            raise ValueError(f"visual_audio_board.json 第 {i} 段未对应重组剧情节点")
 
 
 def emotion_preset_info(cosyvoice_root: Path) -> tuple[set[str], str]:
@@ -63,7 +95,7 @@ def emotion_preset_info(cosyvoice_root: Path) -> tuple[set[str], str]:
     return set(presets), sha256(path)
 
 
-def validate_manju_narration(narration: Any, *, available_emotions: set[str]) -> int:
+def validate_manju_narration(narration: Any, *, available_emotions: set[str], narrative_beat_ids: Optional[set[str]] = None) -> int:
     """Require grounded acting labels outside spoken text and short instruct2 takes."""
     if not isinstance(narration, list) or not narration:
         raise ValueError("漫剧解说需要非空的 narration.json")
@@ -79,6 +111,8 @@ def validate_manju_narration(narration: Any, *, available_emotions: set[str]) ->
         text = segment.get("narration")
         if not isinstance(text, str) or not text.strip():
             raise ValueError(f"第 {i} 段旁白为空")
+        if narrative_beat_ids is not None and segment.get("narrative_beat_id") not in narrative_beat_ids:
+            raise ValueError(f"第 {i} 段旁白未对应重组剧情节点")
         if re.search(r"[（(【\[]\s*(?:震惊|惊讶|激动|无奈|笑|叹气|哭|愤怒|调侃|紧张)[^）)】\]]{0,12}[）)】\]]", text):
             raise ValueError(f"第 {i} 段把舞台指令写进了旁白文本")
         if emotion != "neutral":
@@ -157,19 +191,23 @@ def validate_story_index(work_dir: Path, *, selected_source_ids: Optional[set[st
             raise ValueError(f"人物 {char['name']} 缺少来源证据")
         for j, row in enumerate(evidence, 1):
             _check_evidence(row, source_ids, f"人物 {char['name']} 证据 {j}")
+    beat_ids: set[str] = set()
     for i, beat in enumerate(doc["beats"], 1):
         _check_evidence(beat, source_ids, f"剧情节点 {i}")
+        if not isinstance(beat.get("id"), str) or not beat["id"].strip() or beat["id"] in beat_ids:
+            raise ValueError(f"剧情节点 {i} 缺少唯一 id")
+        beat_ids.add(beat["id"])
         if not isinstance(beat.get("summary"), str) or not beat["summary"].strip():
             raise ValueError(f"剧情节点 {i} 缺少 summary")
     if selected_source_ids:
         indexed = {beat["source_id"] for beat in doc["beats"]}
-        missing = selected_source_ids - indexed
+        missing = (source_ids | selected_source_ids) - indexed
         if missing:
             raise ValueError(f"story_index.json 缺少入选原集的剧情节点：{sorted(missing)}")
     return doc
 
 
-def validate_manju_edit_plan(clip_plan: Dict[str, Any]) -> None:
+def validate_manju_edit_plan(clip_plan: Dict[str, Any], *, narrative_beat_ids: Optional[set[str]] = None) -> None:
     """Reject long continuous excerpts that amount to joining episodes with narration."""
     clips = clip_plan.get("clips") if isinstance(clip_plan, dict) else None
     if not isinstance(clips, list) or not clips:
@@ -181,6 +219,8 @@ def validate_manju_edit_plan(clip_plan: Dict[str, Any]) -> None:
     for i, clip in enumerate(clips, 1):
         if not isinstance(clip, dict) or not isinstance(clip.get("reason"), str) or not clip["reason"].strip():
             raise ValueError(f"第 {i} 个漫剧镜头缺少剧情取舍 reason")
+        if narrative_beat_ids is not None and clip.get("narrative_beat_id") not in narrative_beat_ids:
+            raise ValueError(f"第 {i} 个镜头未对应重组剧情节点")
         start, end = float(clip["start"]), float(clip["end"])
         duration = end - start
         total += duration

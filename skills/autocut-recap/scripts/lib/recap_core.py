@@ -490,8 +490,8 @@ def build_clip_brief(work_dir: Path) -> Path:
         brief["creative_requirements"] = [
             "查看实际故事板/原视频；本地 vlm_analysis.json 只是镜头索引",
             "先建带源时间码的跨集人物与剧情索引；入选原集都要有剧情节点",
-            "在 recap_story_plan.json 写有证据的 hook、主线因果与叙述视角",
-            "在 visual_audio_board.json 为入选片段写 character_emotion 与 emotion_evidence",
+            "从索引里选一个完整冲突弧，在 recap_story_plan.json.narrative_beats 重写钩子、局势变化、转折与结尾，每段引用索引节点",
+            "在 visual_audio_board.json 为入选片段写 character_emotion、emotion_evidence 与 narrative_beat_id",
             "只取推动剧情的短镜头；单段连续原片不超过18秒，约每12秒至少一次有意义的剪辑",
             "保留关键原声台词，笑点来自原片行为或真实反差",
         ]
@@ -573,7 +573,8 @@ def build_narration_brief(work_dir: Path, group_window_sec: float = 90.0) -> Pat
         brief["local_emotion_presets"] = ["neutral", *sorted(emotions)]
         brief["local_emotion_note"] = "本封装的 Fun-CosyVoice3 适配器支持短段 emotion；上游通用 index-tts 提示不适用于本地漫剧模式。"
         brief["creative_requirements"] = [
-            "按剪后画面写有故事推进的旁白，不逐镜复述、不重复必保原声台词",
+            "按剪后画面及 narrative_beats 写有故事推进的旁白，每段填写 narrative_beat_id；实际配音至少覆盖成片60%",
+            "不逐镜复述、不重复必保原声台词，让旁白跨集解释因果与关系变化",
             "先核人物称呼、事件和伏笔兑现，再删空话、重复句式并调整笑点与停顿",
             "区分原片人物情绪与解说员 emotion；严肃片段不硬加吐槽",
             "全片锁死单一主底色 emotion（默认推荐全片统一 calm_explain），严禁逐句换情绪或高频在 neutral(zero_shot) 与多种 instruct2 间横跳；仅在不可替代的高潮转折处允许至多 1–2 次轻量切换",

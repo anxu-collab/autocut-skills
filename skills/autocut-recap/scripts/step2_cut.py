@@ -39,9 +39,10 @@ def main(argv=None) -> int:
     clip_plan = validate_clip_plan(work_dir)
     if data.get("genre") == "manju":
         validate_manju_target_minutes(data["target_minutes"])
-        validate_manju_plan(work_dir)
         validate_story_index(work_dir, selected_source_ids={c["source_id"] for c in clip_plan["clips"]})
-        validate_manju_edit_plan(clip_plan)
+        validate_manju_plan(work_dir)
+        story = read_json(work_dir / "recap_story_plan.json")
+        validate_manju_edit_plan(clip_plan, narrative_beat_ids={b["id"] for b in story["narrative_beats"]})
 
     # Ensure voice calibration exists before narration writing
     voice_sample = calibrate_voice(task_path, cfg)
