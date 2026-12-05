@@ -14,7 +14,7 @@ flowchart LR
 
 ## Triple Original-Audio Handoff Guard
 
-`manju` uses a different timing at Step 2: the existing `cut.py --normalize-only` writes a planned output timeline without encoding `edited_source.mp4`. The Agent writes narration against that timeline, and Step 3 makes the one planned cut plus TTS and assembly. The source dialogue index comes from the cached local ASR files. With separated stems, final mixing admits original speech only inside protected dialogue windows; narration cannot share those windows.
+`manju` first writes an untimed `story_script.json` from the cached local dialogue index. `step_story_voice.py` synthesizes its narrator units and measures their actual durations before any clip plan exists. The Agent then jointly positions narration, chosen original dialogue and visuals. Step 2's existing `cut.py --normalize-only` checks that arrangement without encoding `edited_source.mp4`; Step 3 makes the single planned cut and reuses cached TTS audio. With separated stems, final mixing admits original speech only inside protected dialogue windows.
 
 1. **Contract Gate (`validate_clip_plan` & `protected_audio`)**:
    - Guarantees `required_evidence.nodes` contains valid `track: "audio"` windows and preserves them through `clip_plan_validated.json`.

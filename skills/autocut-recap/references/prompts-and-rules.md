@@ -6,7 +6,7 @@ The host Agent directly owns both creative stages (zero external LLM API keys).
 
 Read `agent_brief_clips.json` before writing the story and clip plan. For `manju`, its dialogue lives in `source_dialogue_index.json`: read that locally extracted index once, then inspect only relevant source frames; never rerun ASR to rewrite a plan.
 
-For `genre: manju`, apply [manju-mode.md](./manju-mode.md) in both takeovers. Its grounded character-emotion analysis and narration revision take priority over the generic fixed cold-open shape below when the source calls for a different opening.
+For `genre: manju`, apply [manju-mode.md](./manju-mode.md). First write `story_index.json`, `recap_story_plan.json` and untimed `story_script.json`; select shots only after `step_story_voice.py` measures the narration. The fixed cold-open shape below is generic guidance, never a manju requirement.
 
 1. **UC-Shock Viral Title First (`hook_title`)**:
    - **Never summarize chronologically like a boring log.** First mine the sharpest source-grounded contradiction or reversal in the dialogue cues (`source_dialogue_index.json` for manju), then craft a hook grounded in real dialogue facts.
@@ -26,7 +26,7 @@ For `genre: manju`, apply [manju-mode.md](./manju-mode.md) in both takeovers. It
 
 ## §2 Agent Takeover 2: Narration Writing (`narration.json`)
 
-Read `agent_brief_narration.json` (especially `voice_characters_per_second`, `groups[]`, and `all_protected_audio`). For `manju`, this is a normalized pre-render timeline; write narration before the first video cut.
+For ordinary mode, read `agent_brief_narration.json` after the rough cut. For `manju`, read `story_voice_measurement.json` first, then jointly write `narration.json`, protected original dialogue and `clip_plan.json`; Step 2's normalized brief is a check on that arrangement, not the source of the story.
 
 1. **Zero Overlap with Protected Original Audio (Hard Gate)**:
    - Every narration segment `[start, end]` MUST stay completely outside every `[span.start, span.end]` in `all_protected_audio` (enforced at `0.001s` tolerance).

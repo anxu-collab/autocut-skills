@@ -25,14 +25,13 @@ def test_manju_task_persists_mode_without_changing_default(tmp_path):
     assert load_task(normal)["genre"] == "short_drama"
     assert load_task(manju)["genre"] == "manju"
     assert load_task(manju)["target_minutes"] == 3.25
-    for minutes in (2.99, 3.51):
-        with pytest.raises(ValueError, match="3:00–3:30"):
-            create_task(work_root=tmp_path, sources_info=info, target_minutes=minutes, voice="V027", cfg=cfg, genre="manju")
-    from lib.manju import validate_manju_output_seconds
-    for seconds in (179.9, 210.1):
-        with pytest.raises(ValueError, match="实际剪辑时长"):
-            validate_manju_output_seconds(seconds)
-    validate_manju_output_seconds(195.0)
+    for minutes in (2.5, 5.0):
+        create_task(work_root=tmp_path, sources_info=info, target_minutes=minutes, voice="V027", cfg=cfg, genre="manju")
+    from lib.manju import manju_duration_advice, validate_manju_output_seconds
+    validate_manju_output_seconds(300.0)
+    assert "拆" in manju_duration_advice(300.0)
+    with pytest.raises(ValueError, match="正数"):
+        validate_manju_output_seconds(0)
 
 
 def test_manju_clip_brief_points_to_one_local_dialogue_index(tmp_path):
@@ -63,6 +62,9 @@ def test_manju_step2_plans_without_video_render(tmp_path, monkeypatch):
     atomic_write_json(task_path, {"genre": "manju"})
     atomic_write_json(tmp_path / "clip_plan.json", {"clips": [{"source_id": "S01", "start": 0, "end": 8}]})
     atomic_write_json(tmp_path / "recap_story_plan.json", {"narrative_beats": [{"id": "n1"}]})
+    atomic_write_json(tmp_path / "story_script.json", {"units": []})
+    atomic_write_json(tmp_path / "story_voice_measurement.json", {"segments": []})
+    atomic_write_json(tmp_path / "narration.json", [{"start": 10, "end": 20}])
     monkeypatch.setattr(step2_cut, "load_task", lambda _: {"genre": "manju", "target_minutes": 3.25, "title": "测试"})
     monkeypatch.setattr(step2_cut, "load_config", lambda _: {"recap": {"narration_group_window_sec": 90}})
     monkeypatch.setattr(step2_cut, "validate_clip_plan", lambda _: {"clips": [{"source_id": "S01", "start": 0, "end": 8}]})
@@ -72,6 +74,7 @@ def test_manju_step2_plans_without_video_render(tmp_path, monkeypatch):
     monkeypatch.setattr(step2_cut, "calibrate_voice", lambda *_a: {"characters_per_second": 4.7})
     monkeypatch.setattr(step2_cut, "protected_audio", lambda _: [{"start": 0.0, "end": 1.0}])
     monkeypatch.setattr(step2_cut, "build_narration_brief", lambda *_a, **_kw: tmp_path / "agent_brief_narration.json")
+    monkeypatch.setattr(step2_cut, "validate_story_arrangement", lambda *_a: {"story_units": 2})
     monkeypatch.setattr(step2_cut, "run_upstream_skill", lambda *_a: pytest.fail("video render must not run"))
     monkeypatch.setattr(step2_cut, "print_json_result", lambda _: None)
 
@@ -96,6 +99,79 @@ def test_manju_source_vocals_only_in_protected_dialogue():
     assert "gte(t,20.000000)*lt(t,23.000000)" in expr
     with pytest.raises(ValueError, match="必保原声窗口"):
         build_protected_vocal_expr({"qc": {}})
+
+
+def test_story_script_is_written_and_voiced_before_shot_timing(tmp_path):
+    from lib.runtime import atomic_write_json, read_json, sha256
+    from lib.story_first import validate_story_arrangement, validate_story_script, write_voice_probe
+
+    atomic_write_json(tmp_path / "multi_source_manifest.json", {"sources": [{"source_id": "S01"}]})
+    atomic_write_json(tmp_path / "story_index.json", {"beats": [{"id": "b1"}]})
+    atomic_write_json(tmp_path / "recap_story_plan.json", {"pov": "第三人称", "hook": "报告反转", "spine": "真假身份", "chapters": ["追查"], "narrative_beats": [
+        {"id": f"n{i}", "role": role, "summary": role, "index_beat_ids": ["b1"]}
+        for i, role in enumerate(("hook", "setup", "turn", "cliffhanger"), 1)
+    ]})
+    story = {"schema": "autocut_recap_story_script_v1", "pov": "第三人称", "core_conflict": "真假身份", "units": [
+        {"id": "u1", "kind": "narration", "narrative_beat_id": "n1", "evidence_beat_ids": ["b1"],
+         "visual_intent": "先见到报告", "text": "他以为答案到手，结果才刚开始。", "emotion": "calm_explain"},
+        {"id": "u2", "kind": "original_dialogue", "narrative_beat_id": "n1", "evidence_beat_ids": ["b1"],
+         "visual_intent": "保留追问", "source_id": "S01", "start": 10, "end": 12, "text": "孩子在哪？"},
+    ]}
+    atomic_write_json(tmp_path / "story_script.json", story)
+    validated = validate_story_script(tmp_path, available_emotions={"calm_explain"})
+    assert read_json(write_voice_probe(tmp_path, validated))[0]["story_unit_id"] == "u1"
+    plan_doc = read_json(tmp_path / "recap_story_plan.json")
+    plan_doc["narrative_beats"][1]["index_beat_ids"] = ["missing"]
+    atomic_write_json(tmp_path / "recap_story_plan.json", plan_doc)
+    with pytest.raises(ValueError, match="配音前叙事节点.*真实剧情索引"):
+        validate_story_script(tmp_path, available_emotions={"calm_explain"})
+    plan_doc["narrative_beats"][1]["index_beat_ids"] = ["b1"]
+    atomic_write_json(tmp_path / "recap_story_plan.json", plan_doc)
+    atomic_write_json(tmp_path / "story_voice_measurement.json", {
+        "story_script_sha256": sha256(tmp_path / "story_script.json"),
+        "segments": [{"story_unit_id": "u1", "audio_duration": 2.0}],
+    })
+    atomic_write_json(tmp_path / "narration.json", [{
+        "story_unit_id": "u1", "start": 0, "end": 2.5,
+        "narration": story["units"][0]["text"], "emotion": "calm_explain", "narrative_beat_id": "n1",
+    }])
+    atomic_write_json(tmp_path / "clip_plan.json", {"required_evidence": {"nodes": [{
+        "id": "u2", "track": "audio", "source_id": "S01", "start": 9.8, "end": 12.3,
+    }]}})
+    plan = {"qc": {"required_evidence": {"nodes": [{"id": "u2", "occurrences": [{"start": 4, "end": 6.5}]}]}}}
+    assert validate_story_arrangement(tmp_path, plan)["story_units"] == 2
+    atomic_write_json(tmp_path / "narration.json", [{
+        "story_unit_id": "u1", "start": 0, "end": 2.5,
+        "narration": "把原声照念一遍", "emotion": "calm_explain", "narrative_beat_id": "n1",
+    }])
+    with pytest.raises(ValueError, match="不一致"):
+        validate_story_arrangement(tmp_path, plan)
+
+
+def test_story_voice_measurement_reuses_cached_audio_without_model(tmp_path, monkeypatch):
+    import step_story_voice
+    from lib.runtime import atomic_write_json, sha256
+
+    task = tmp_path / "autocut_task.json"
+    script = tmp_path / "story_script.json"
+    audio = tmp_path / "take.wav"
+    atomic_write_json(task, {"genre": "manju"})
+    atomic_write_json(script, {"schema": "autocut_recap_story_script_v1", "units": []})
+    audio.write_bytes(b"voice")
+    atomic_write_json(tmp_path / "story_voice_measurement.json", {
+        "story_script_sha256": sha256(script), "task_sha256": sha256(task),
+        "adapter_sha256": sha256(step_story_voice.ADAPTER_PATH),
+        "emotion_presets_sha256": "preset",
+        "segments": [{"story_unit_id": "u1", "audio_path": str(audio), "audio_sha256": sha256(audio), "audio_duration": 2.0}],
+    })
+    monkeypatch.setattr(step_story_voice, "load_task", lambda _: {"genre": "manju"})
+    monkeypatch.setattr(step_story_voice, "discover_cosyvoice_root", lambda _: tmp_path)
+    monkeypatch.setattr(step_story_voice, "emotion_preset_info", lambda _: ({"calm_explain"}, "preset"))
+    monkeypatch.setattr(step_story_voice, "validate_story_script", lambda *_a, **_kw: {"units": []})
+    monkeypatch.setattr(step_story_voice, "require_gpu_ready", lambda _: pytest.fail("cache hit must not load model"))
+    monkeypatch.setattr(step_story_voice, "run_isolated", lambda *_a, **_kw: pytest.fail("cache hit must not synthesize"))
+    monkeypatch.setattr(step_story_voice, "print_json_result", lambda _: None)
+    assert step_story_voice.main(["--task", str(task)]) == 0
 
 
 def test_manju_plan_requires_creative_outputs(tmp_path):
@@ -172,8 +248,7 @@ def test_manju_narrative_mapping_and_voiceover_coverage(tmp_path):
     with pytest.raises(ValueError, match="重组剧情节点"):
         validate_manju_narration([line], available_emotions={"calm_explain"}, narrative_beat_ids={"n1"})
     atomic_write_json(tmp_path / "tts_meta.json", {"segments": [{"audio_duration": 100}]})
-    with pytest.raises(ValueError, match="至少 60%"):
-        validate_manju_voiceover_coverage(tmp_path, 195)
+    assert 0 < validate_manju_voiceover_coverage(tmp_path, 195) < 0.60
     atomic_write_json(tmp_path / "tts_meta.json", {"segments": [{"audio_duration": 120}]})
     assert validate_manju_voiceover_coverage(tmp_path, 195) > 0.60
 

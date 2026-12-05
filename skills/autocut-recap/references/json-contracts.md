@@ -39,7 +39,16 @@ Written by `step1_init.py` inside `<work_root>/<新标题>-解说-<uid8>/`:
 
 For `manju`, Step 1 writes `source_dialogue_index.json` from the cached per-source `asr_result.json` files. `agent_brief_clips.json` carries its path and per-source counts/quiet windows instead of repeating all dialogue cues. The Agent reads the index once and authors the story and clip plan without another extraction.
 
-With `--genre manju`, `recap_story_plan.json` also requires `hook` and at least four `narrative_beats[]` with unique `id`, `role`, `summary`, and `index_beat_ids[]`. Roles must include a hook, a turn, and a payoff or cliffhanger. Every `visual_audio_board.json.clips[]`, `clip_plan.json.clips[]`, and `narration.json[]` maps to a `narrative_beat_id`; source-character emotion remains separate from narrator performance. Required `story_index.json` has `schema: autocut_recap_story_index_v1`, nonempty `characters[].{name,aliases,evidence[]}` and nonempty `beats[].{id,source_id,start,end,summary,kind}`; each evidence span uses a real source and SOURCE timeline seconds. Every scoped source needs a plot beat. The edit gate rejects continuous original excerpts over 18 seconds (including adjacent split clips) and an average clip length over 12 seconds. Actual TTS speech must cover at least 60% of the final timeline.
+With `--genre manju`, `recap_story_plan.json` also requires `hook` and at least four `narrative_beats[]` with unique `id`, `role`, `summary`, and `index_beat_ids[]`. Roles include a hook, a turn, and a payoff or cliffhanger. Required `story_index.json` has `schema: autocut_recap_story_index_v1`, nonempty `characters[].{name,aliases,evidence[]}` and nonempty `beats[].{id,source_id,start,end,summary,kind}`; each evidence span uses a real source and SOURCE timeline seconds. Each scoped source needs a plot beat. The edit gate rejects continuous original excerpts over 18 seconds (including adjacent split clips) and an average clip length over 12 seconds. Around three minutes is advice; narrator coverage is measured, not forced to a percentage.
+
+Before any `clip_plan.json`, author `story_script.json` in story order:
+```json
+{"schema":"autocut_recap_story_script_v1","pov":"第三人称","core_conflict":"真假身份","part_number":1,"units":[
+  {"id":"u1","kind":"narration","narrative_beat_id":"n1","evidence_beat_ids":["b1"],"visual_intent":"先见报告","text":"他以为答案到手，结果才刚开始。","emotion":"calm_explain"},
+  {"id":"u2","kind":"original_dialogue","narrative_beat_id":"n1","evidence_beat_ids":["b1"],"visual_intent":"保留追问","source_id":"S01","start":10,"end":12,"text":"孩子在哪？"}
+]}
+```
+`step_story_voice.py` writes `story_voice_measurement.json` with each narration unit's real `audio_duration`. It uses the same per-text TTS cache as final rendering. A longer story may be divided into separate tasks with distinct `part_number` values; each part needs its own coherent arc.
 
 - `story_index.json`:
   ```json
@@ -80,7 +89,7 @@ With `--genre manju`, `recap_story_plan.json` also requires `hook` and at least 
 
 ## 4. Agent Takeover 2 Output: `narration.json`
 
-For `manju`, Step 2 first writes `clip_plan_validated.json` and `agent_brief_narration.json` using the vendored `cut.py --normalize-only` path. No `edited_source.mp4` exists yet. `preflight_lock.json` binds the raw and normalized plans; Step 3 refuses a silently changed plan, then cuts and renders once. Narration windows avoid protected original dialogue. The narrator adds information or a brief grounded tease rather than restating an audible source line.
+For `manju`, `narration.json[]` additionally includes `story_unit_id`, identical text/emotion to its measured story unit, and a window long enough for measured audio. Original-dialogue `required_evidence.nodes[].id` equals its story unit ID and covers the full source line. After the joint arrangement, Step 2 writes `clip_plan_validated.json` using vendored `cut.py --normalize-only`; `preflight_lock.json` binds the story, measurement, narration and shot plan. Step 3 refuses silent changes and renders once. Narration and original-dialogue windows must not overlap. The narrator adds information or a brief grounded tease rather than restating an audible source line.
 
 JSON array of narration segments in **edited timeline seconds**:
 ```json
@@ -100,9 +109,9 @@ With `--genre manju`, every segment also has `emotion` (`neutral` or one of `age
 ## 5. Final Output: `recap_delivery_manifest.json` (`schema: autocut_recap_delivery_v1`)
 
 Written by `step3_render.py` into `<delivery_dir>/recap_delivery_manifest.json`:
-- `title`, `task_dir`, `delivery_dir`, `cover_image`
+- `title`, `task_dir`, `delivery_dir`, `cover_image`; manju also records `part_number` and nonblocking `duration_advice`
 - `voice`: Locked `Fun-CosyVoice3` voice binding (`voice_id`, `preset`, `reference_sha256`)
 - `video`: `{path, sha256, size_bytes, duration_sec, canvas}`
-- `files`: Paths to `task_json`, `clip_plan_validated_json`, `narration_json`, `timeline_json`, `final_qc_json`, `audible_source_evidence_json`, `shotcut_mlt`
+- `files`: Paths to `task_json`, `clip_plan_validated_json`, `narration_json`, `timeline_json`, `final_qc_json`, `audible_source_evidence_json`, `shotcut_mlt`; manju also records `story_script_json` and `story_voice_measurement_json`
 - Additional paths when present: `narration_wav`, `subtitle_srt`, `subtitle_ass`, optional `editorial_review_json` and `jianying_draft`. For `manju`, `story_index_json` is required. The latter two are opt-in and never required for automatic recap MP4 delivery.
 - `final_qc`: Upstream QC verification summary

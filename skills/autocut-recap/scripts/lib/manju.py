@@ -23,24 +23,35 @@ REVIEW_CHECKS = (
 
 
 def validate_manju_target_minutes(minutes: float) -> None:
-    """Apply the user's 3:00–3:30 duration standard to manju recaps."""
-    if not 3.0 <= float(minutes) <= 3.5:
-        raise ValueError("漫剧解说目标时长必须在 3:00–3:30 之间")
+    """Require a usable positive target; around three minutes is advice, not a gate."""
+    if not math.isfinite(float(minutes)) or float(minutes) <= 0:
+        raise ValueError("漫剧解说建议目标时长必须为正数")
 
 
 def validate_manju_output_seconds(seconds: float) -> None:
-    """Check the edited timeline, not only the requested target."""
-    if not 180.0 <= float(seconds) <= 210.0:
-        raise ValueError("漫剧解说实际剪辑时长必须在 3:00–3:30 之间")
+    """Reject only unusable durations; report pacing advice separately."""
+    if not math.isfinite(float(seconds)) or float(seconds) <= 0:
+        raise ValueError("漫剧解说实际剪辑时长必须为正数")
+
+
+def manju_duration_advice(seconds: float) -> str:
+    validate_manju_output_seconds(seconds)
+    if seconds > 240:
+        return "超过约四分钟；检查是否适合拆为两条各自完整的解说故事"
+    if seconds > 210:
+        return "略长于三分钟左右的建议目标；按故事节奏决定是否拆分"
+    if seconds < 150:
+        return "篇幅偏短；检查剧情转折是否交代完整"
+    return "接近三分钟的建议节奏"
 
 
 def validate_manju_voiceover_coverage(work_dir: Path, total_seconds: float) -> float:
-    """Require the delivered story to be led by synthesized narration."""
+    """Measure narrator coverage without forcing filler over useful original dialogue."""
     meta = read_json(Path(work_dir) / "tts_meta.json") or {}
     voiced = sum(float(s.get("audio_duration") or 0) for s in meta.get("segments") or [] if isinstance(s, dict))
     coverage = voiced / float(total_seconds) if total_seconds else 0.0
-    if coverage < 0.60:
-        raise ValueError(f"漫剧旁白仅占 {coverage:.1%}，解说应主导成片（至少 60%）")
+    if coverage <= 0:
+        raise ValueError("漫剧解说缺少实际配音")
     return coverage
 
 

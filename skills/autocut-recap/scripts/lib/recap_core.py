@@ -241,8 +241,6 @@ def task_environment(task_path: Path, data: Optional[Dict[str, Any]] = None) -> 
         extra["AUTOCUT_RECAP_TTS_PYTHON"] = str(tdata["tts_python"])
     if tdata.get("numba_cache_dir"):
         extra["AUTOCUT_RECAP_NUMBA_CACHE"] = str(tdata["numba_cache_dir"])
-    if tdata.get("genre") == "manju":
-        extra["RECAP_MIN_TTS_COVERAGE"] = "0.60"
     return isolated_environment(extra)
 
 
@@ -525,10 +523,12 @@ def build_clip_brief(work_dir: Path) -> Path:
     if task.get("genre") == "manju":
         brief["source_dialogue_index"] = str(work / "source_dialogue_index.json")
         brief["expected_outputs"]["story_index_json"] = str(work / "story_index.json")
+        brief["expected_outputs"]["story_script_json"] = str(work / "story_script.json")
+        brief["expected_outputs"]["story_voice_measurement_json"] = str(work / "story_voice_measurement.json")
         brief["creative_requirements"] = [
             "查看实际故事板/原视频；本地 vlm_analysis.json 只是镜头索引",
             "先建带源时间码的跨集人物与剧情索引；入选原集都要有剧情节点",
-            "从索引里选一个完整冲突弧，在 recap_story_plan.json.narrative_beats 重写钩子、局势变化、转折与结尾，每段引用索引节点",
+            "从索引里选完整冲突弧，先写 recap_story_plan.json 和无镜头时长限制的 story_script.json，再测配音；此时不写 clip_plan.json",
             "在 visual_audio_board.json 为入选片段写 character_emotion、emotion_evidence 与 narrative_beat_id",
             "只取推动剧情的短镜头；单段连续原片不超过18秒，约每12秒至少一次有意义的剪辑",
             "保留关键原声台词，笑点来自原片行为或真实反差",
@@ -539,7 +539,7 @@ def build_clip_brief(work_dir: Path) -> Path:
 
 
 def build_narration_brief(work_dir: Path, group_window_sec: float = 90.0) -> Path:
-    """Assemble post-cut timeline, protected original audio windows, and voice rate for Agent Takeover 2."""
+    """Summarize the already jointly arranged plan and original-audio windows."""
     work = Path(work_dir).resolve()
     task = read_json(work / "autocut_task.json") or {}
     plan = read_json(work / "clip_plan_validated.json")
@@ -619,7 +619,7 @@ def build_narration_brief(work_dir: Path, group_window_sec: float = 90.0) -> Pat
         brief["local_emotion_presets"] = ["neutral", *sorted(emotions)]
         brief["local_emotion_note"] = "本封装的 Fun-CosyVoice3 适配器支持短段 emotion；上游通用 index-tts 提示不适用于本地漫剧模式。"
         brief["creative_requirements"] = [
-            "按免渲染预排时间轴及 narrative_beats 一次写好旁白，每段填写 narrative_beat_id；实际配音至少覆盖成片60%",
+            "故事文案及配音时长在预排前已确定；此简报用于复核声画、原声完整性和窗口，不作为写稿起点",
             "不逐镜复述，不翻译或解释必保原声台词；该台词交给原声，旁白只补因果、反差或一句有依据的调侃",
             "先核人物称呼、事件和伏笔兑现，再删空话、重复句式并调整笑点与停顿",
             "区分原片人物情绪与解说员 emotion；严肃片段不硬加吐槽",

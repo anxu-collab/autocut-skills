@@ -30,7 +30,8 @@ from lib.runtime import (
 )
 from lib.shotcut_recap import export_shotcut
 from lib.stem_mix import remix_with_intact_bgm_and_ducked_vocals
-from lib.manju import emotion_preset_info, prepare_editorial_review, validate_manju_edit_plan, validate_manju_narration, validate_manju_output_seconds, validate_manju_plan, validate_manju_target_minutes, validate_manju_tts_output, validate_manju_voiceover_coverage, validate_story_index
+from lib.manju import emotion_preset_info, manju_duration_advice, prepare_editorial_review, validate_manju_edit_plan, validate_manju_narration, validate_manju_output_seconds, validate_manju_plan, validate_manju_target_minutes, validate_manju_tts_output, validate_manju_voiceover_coverage, validate_story_index
+from lib.story_first import validate_story_arrangement
 from lib.optional_exports import export_jianying
 
 
@@ -71,8 +72,17 @@ def main(argv=None) -> int:
     if data.get("genre") == "manju" and preflight_lock:
         if preflight_lock.get("clip_plan_sha256") != sha256(work_dir / "clip_plan.json"):
             raise ValueError("预排后镜头方案已变化；请先重新运行 step2_cut.py 的免渲染检查，再写解说")
+        for key, filename in (
+            ("story_script_sha256", "story_script.json"),
+            ("story_voice_measurement_sha256", "story_voice_measurement.json"),
+            ("narration_sha256", "narration.json"),
+        ):
+            if preflight_lock.get(key) and preflight_lock[key] != sha256(work_dir / filename):
+                raise ValueError(f"{filename} 在预排后已变化；请重新运行免渲染编排检查")
         if not (work_dir / "edited_source.mp4").is_file() and preflight_lock.get("validated_plan_sha256") != sha256(work_dir / "clip_plan_validated.json"):
             raise ValueError("预排时间轴已变化；请先重新运行 step2_cut.py 的免渲染检查")
+        if preflight_lock.get("story_script_sha256"):
+            validate_story_arrangement(work_dir, plan_validated)
     if data.get("genre") == "manju":
         validate_manju_target_minutes(data["target_minutes"])
         authored_plan = read_json(work_dir / "clip_plan.json")
@@ -170,6 +180,7 @@ def main(argv=None) -> int:
         "created_at": now_iso(),
         "title": data.get("title") or safe_title,
         "genre": data.get("genre", "short_drama"),
+        "part_number": (read_json(work_dir / "story_script.json") or {}).get("part_number", 1) if data.get("genre") == "manju" else None,
         "series_code": data.get("series_code") or "",
         "task_dir": str(work_dir),
         "delivery_dir": str(delivery_dir),
@@ -181,6 +192,7 @@ def main(argv=None) -> int:
             "expressive_segments": expressive_count,
             "emotion_presets_sha256": emotion_preset_sha,
         },
+        "duration_advice": manju_duration_advice(float(timeline_doc.get("duration") or 0)) if data.get("genre") == "manju" else None,
         "audio_mix": mix_info,
         "video": {
             "path": str(final_mp4.resolve()),
@@ -196,6 +208,8 @@ def main(argv=None) -> int:
             "clip_plan_validated_json": str((work_dir / "clip_plan_validated.json").resolve()),
             "narration_json": str(narration_path.resolve()),
             "story_index_json": str((work_dir / "story_index.json").resolve()) if (work_dir / "story_index.json").is_file() else None,
+            "story_script_json": str((work_dir / "story_script.json").resolve()) if (work_dir / "story_script.json").is_file() else None,
+            "story_voice_measurement_json": str((work_dir / "story_voice_measurement.json").resolve()) if (work_dir / "story_voice_measurement.json").is_file() else None,
             "narration_wav": str(narration_wav.resolve()) if narration_wav.is_file() else None,
             "subtitle_srt": str((work_dir / "subtitles.srt").resolve()) if (work_dir / "subtitles.srt").is_file() else None,
             "subtitle_ass": str((work_dir / "subtitles.ass").resolve()) if (work_dir / "subtitles.ass").is_file() else None,

@@ -9,7 +9,7 @@ env:
 
 recap:
   target_minutes: 12.0
-  manju_target_minutes: 3.25
+  manju_target_minutes: 3.0
   # Default curated voice (locked user-approved female narration reference).
   default_voice: USER_初见玫瑰_参考人声_20261203
   default_preset: short_video_stable

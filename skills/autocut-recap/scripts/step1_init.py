@@ -64,7 +64,7 @@ def main(argv=None) -> int:
                 start=args.start,
                 end=args.end,
             )
-        default_minutes = (cfg["recap"].get("manju_target_minutes", 3.25) if args.genre == "manju"
+        default_minutes = (cfg["recap"].get("manju_target_minutes", 3.0) if args.genre == "manju"
                            else cfg["recap"].get("target_minutes", 12.0))
         target_minutes = args.target_minutes if args.target_minutes is not None else float(default_minutes)
         task_path = create_task(
