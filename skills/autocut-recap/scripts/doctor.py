@@ -32,6 +32,15 @@ from lib.voice_catalog import DEFAULT_VOICE_ID, verify_bundled_voices
 REQUIRED_PACKAGES = ["yaml", "PIL", "numpy", "soundfile", "packaging", "cv2"]
 
 
+def _portrait_cv2_ready(module) -> bool:
+    """Check the OpenCV pieces actually used by mandatory portrait framing."""
+    cascade_dir = getattr(getattr(module, "data", None), "haarcascades", "")
+    return (callable(getattr(module, "CascadeClassifier", None))
+            and callable(getattr(module, "VideoCapture", None))
+            and bool(cascade_dir)
+            and (Path(cascade_dir) / "haarcascade_frontalface_default.xml").is_file())
+
+
 def _check_binary(bin_path: str) -> Dict[str, Any]:
     resolved = shutil.which(bin_path) or (str(Path(bin_path).resolve()) if Path(bin_path).is_file() else "")
     if not resolved:
@@ -109,7 +118,9 @@ def main(argv=None) -> int:
     missing_pkgs = []
     for pkg in REQUIRED_PACKAGES:
         try:
-            importlib.import_module(pkg)
+            module = importlib.import_module(pkg)
+            if pkg == "cv2" and not _portrait_cv2_ready(module):
+                raise RuntimeError("OpenCV 缺少 CascadeClassifier、VideoCapture 或 Haar 人脸检测资源")
             pkg_status[pkg] = True
         except Exception:
             pkg_status[pkg] = False

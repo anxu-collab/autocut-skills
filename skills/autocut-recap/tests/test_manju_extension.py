@@ -364,6 +364,7 @@ def test_doctor_checks_emotion_presets_for_manju_mode(tmp_path, monkeypatch, cap
     monkeypatch.setattr(doctor, "_check_tts_python", lambda p: {"ok": True, "path": str(tts_py), "cuda": True})
     monkeypatch.setattr(doctor, "query_nvidia_smi", lambda **kw: {"available": True, "gate_ok": True})
     monkeypatch.setattr(doctor, "verify_bundled_voices", lambda: [{"voice_id": "V027", "sha256_ok": True}])
+    monkeypatch.setattr(doctor, "_portrait_cv2_ready", lambda module: True)
     monkeypatch.setattr(doctor, "load_config", lambda path=None: {
         "env": {"ffmpeg": "ffmpeg", "ffprobe": "ffprobe"},
         "recap": {"cosyvoice_root": str(cosy_app.parent), "tts_python": str(tts_py), "default_voice": "V027"},
