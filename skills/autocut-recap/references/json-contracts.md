@@ -37,6 +37,8 @@ Written by `step1_init.py` inside `<work_root>/<新标题>-解说-<uid8>/`:
 
 ## 3. Agent Takeover 1 Outputs
 
+For `manju`, Step 1 writes `source_dialogue_index.json` from the cached per-source `asr_result.json` files. `agent_brief_clips.json` carries its path and per-source counts/quiet windows instead of repeating all dialogue cues. The Agent reads the index once and authors the story and clip plan without another extraction.
+
 With `--genre manju`, `recap_story_plan.json` also requires `hook` and at least four `narrative_beats[]` with unique `id`, `role`, `summary`, and `index_beat_ids[]`. Roles must include a hook, a turn, and a payoff or cliffhanger. Every `visual_audio_board.json.clips[]`, `clip_plan.json.clips[]`, and `narration.json[]` maps to a `narrative_beat_id`; source-character emotion remains separate from narrator performance. Required `story_index.json` has `schema: autocut_recap_story_index_v1`, nonempty `characters[].{name,aliases,evidence[]}` and nonempty `beats[].{id,source_id,start,end,summary,kind}`; each evidence span uses a real source and SOURCE timeline seconds. Every scoped source needs a plot beat. The edit gate rejects continuous original excerpts over 18 seconds (including adjacent split clips) and an average clip length over 12 seconds. Actual TTS speech must cover at least 60% of the final timeline.
 
 - `story_index.json`:
@@ -77,6 +79,8 @@ With `--genre manju`, `recap_story_plan.json` also requires `hook` and at least 
   ```
 
 ## 4. Agent Takeover 2 Output: `narration.json`
+
+For `manju`, Step 2 first writes `clip_plan_validated.json` and `agent_brief_narration.json` using the vendored `cut.py --normalize-only` path. No `edited_source.mp4` exists yet. `preflight_lock.json` binds the raw and normalized plans; Step 3 refuses a silently changed plan, then cuts and renders once. Narration windows avoid protected original dialogue. The narrator adds information or a brief grounded tease rather than restating an audible source line.
 
 JSON array of narration segments in **edited timeline seconds**:
 ```json

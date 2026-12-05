@@ -258,6 +258,23 @@ def _narrate(work_dir, args):
     )
 
 
+def _check_min_tts_coverage_before_assemble(work_dir):
+    """Optional local guard: reject a too-sparse narration before video assembly."""
+    raw = os.environ.get("RECAP_MIN_TTS_COVERAGE", "").strip()
+    if not raw:
+        return
+    minimum = float(raw)
+    meta = read_json_object(Path(work_dir) / "tts_meta.json") or {}
+    plan = read_json_object(Path(work_dir) / "clip_plan_validated.json") or {}
+    total = float(plan.get("total_duration") or 0)
+    voiced = sum(float(s.get("audio_duration") or 0) for s in meta.get("segments") or [] if isinstance(s, dict))
+    if total <= 0 or voiced / total < minimum:
+        raise RuntimeError(
+            f"旁白实际覆盖率 {voiced / total if total else 0:.1%} 低于 {minimum:.0%}；"
+            "请修改 narration.json，复用已合成段落后再组装"
+        )
+
+
 def _deliver(work_dir, args, assemble_video, recap_stem, extra_assemble_args=()):
     """Shared tail of every full/cut run: narration (if owned) -> assemble -> final QC."""
     project = getattr(args, "resolved_project", None)
@@ -270,6 +287,7 @@ def _deliver(work_dir, args, assemble_video, recap_stem, extra_assemble_args=())
         project_binding.check_canvas(project, out_canvas["width"], out_canvas["height"])
     if uses_narration(args):
         _narrate(work_dir, args)
+        _check_min_tts_coverage_before_assemble(work_dir)
     aargs = [str(assemble_video), "--work-dir", str(work_dir), "--recap-stem", recap_stem]
     if not uses_narration(args):
         aargs += ["--audio-mode", args.audio_mode]

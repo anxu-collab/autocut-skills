@@ -4,15 +4,15 @@ The host Agent directly owns both creative stages (zero external LLM API keys).
 
 ## §1 Agent Takeover 1: UC-Hook Title, Non-Linear Story Remix & Must-Keep Original Dialogue
 
-Read `agent_brief_clips.json` carefully before writing `recap_story_plan.json`, `visual_audio_board.json`, and `clip_plan.json`.
+Read `agent_brief_clips.json` before writing the story and clip plan. For `manju`, its dialogue lives in `source_dialogue_index.json`: read that locally extracted index once, then inspect only relevant source frames; never rerun ASR to rewrite a plan.
 
 For `genre: manju`, apply [manju-mode.md](./manju-mode.md) in both takeovers. Its grounded character-emotion analysis and narration revision take priority over the generic fixed cold-open shape below when the source calls for a different opening.
 
 1. **UC-Shock Viral Title First (`hook_title`)**:
-   - **Never summarize chronologically like a boring log.** First mine the single sharpest contradiction, betrayal, reversal, or emotional slap in `sources[].cues` and craft a punchy **UC-shock style Chinese hook title** (strong contrast, concrete numbers/stakes, cliffhanger curiosity — grounded 100% in real dialogue facts, zero fabricated plot).
+   - **Never summarize chronologically like a boring log.** First mine the sharpest source-grounded contradiction or reversal in the dialogue cues (`source_dialogue_index.json` for manju), then craft a hook grounded in real dialogue facts.
    - Example: `苦熬一年只分三万六，一万七还是自己垫的！年夜饭上嫂子当众掀桌，亮出底牌全家瞬间傻眼`
 2. **Evidence-Only Discipline**:
-   - Base all plot beats strictly on `sources[].cues`. If a character's name is uncertain due to ASR typos, use their role ("小叔", "婆婆", "弟媳", "老父亲").
+   - Base all plot beats on local source cues and checked frames. If a character's name is uncertain due to ASR typos, use their role ("小叔", "婆婆", "弟媳", "老父亲").
 3. **Title-Driven Hook-First Remix (`recap_story_plan.json` & `clip_plan.json`)**:
    - **Open with the explosive climax (0–8s cold-open flash-forward)**: Put the sharpest confrontation / reversal line right at the start of `clip_plan.json` to hook viewers in 3 seconds!
    - **Tight non-linear remix structure**:
@@ -26,7 +26,7 @@ For `genre: manju`, apply [manju-mode.md](./manju-mode.md) in both takeovers. It
 
 ## §2 Agent Takeover 2: Narration Writing (`narration.json`)
 
-Read `agent_brief_narration.json` (especially `voice_characters_per_second`, `groups[]`, and `all_protected_audio`).
+Read `agent_brief_narration.json` (especially `voice_characters_per_second`, `groups[]`, and `all_protected_audio`). For `manju`, this is a normalized pre-render timeline; write narration before the first video cut.
 
 1. **Zero Overlap with Protected Original Audio (Hard Gate)**:
    - Every narration segment `[start, end]` MUST stay completely outside every `[span.start, span.end]` in `all_protected_audio` (enforced at `0.001s` tolerance).
@@ -36,7 +36,7 @@ Read `agent_brief_narration.json` (especially `voice_characters_per_second`, `gr
      `chars <= floor((W - 0.3) * voice_characters_per_second * 0.92)`
    - Never cram text into tight windows; upstream locks `narration_cumulative_tempo_max = 1.0` (no speedup distortion).
 3. **Style & Continuity**:
-   - Concrete, vivid Chinese storytelling grounded in the visual/dialogue facts.
+   - Concrete, vivid Chinese storytelling grounded in the visual/dialogue facts. Let a selected original line speak for itself; narrator text adds context, consequences or a short source-grounded tease, never translates or paraphrases that line.
    - Avoid repeating the opening phrase of the previous segment; maintain narrative momentum across `groups[]`.
    - Set `overlaps_speech: false` when speaking over muted/non-protected source regions, and `pause_after_ms` (typically `160`–`300`) for natural phrasing.
    - For `manju`, write and revise the hook and each beat for the selected POV, **lock a single baseline narrator `emotion` across the whole video** (recommended: `calm_explain` throughout, never switching mood every sentence or bouncing between `neutral` (`zero_shot`) and multiple `instruct2` presets; at most 1–2 restrained shifts only on major turning points), and keep character emotion in the visual/audio board with its source evidence. Size narration tightly to the chosen mode's real speaking speed with short `100–250ms` inter-segment pauses so lines flow briskly and continuously without multi-second dead gaps. Never place acting directions inside the spoken `narration` string.

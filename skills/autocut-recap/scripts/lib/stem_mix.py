@@ -1,4 +1,4 @@
-"""Stem-aware audio mixer: intact original BGM + smooth-ducked original vocals + narration."""
+"""Stem-aware audio mixer: intact BGM, controlled original dialogue and narration."""
 from __future__ import annotations
 
 import json
@@ -86,6 +86,20 @@ def build_vocal_duck_expr(
         terms.append(f"min({ramp_in},{ramp_out})")
     activity = f"min({'+'.join(terms)},1)" if len(terms) > 1 else terms[0]
     return f"{open_gain:.4f}-{delta:.4f}*({activity})"
+
+
+def build_protected_vocal_expr(plan: Dict[str, Any]) -> str:
+    """In manju mode, admit source speech only in authored dialogue windows."""
+    checked = (plan.get("qc") or {}).get("required_evidence") or {}
+    spans = [
+        (float(span["start"]), float(span["end"]))
+        for node in checked.get("nodes") or [] if node.get("track") == "audio"
+        for span in node.get("occurrences") or []
+    ]
+    if not spans or any(not math.isfinite(a) or not math.isfinite(b) or not 0 <= a < b for a, b in spans):
+        raise ValueError("漫剧混音缺少有效的必保原声窗口")
+    terms = [f"gte(t,{a:.6f})*lt(t,{b:.6f})" for a, b in _merge_spans(spans, gap_sec=0.0)]
+    return f"if(gt({'+'.join(terms)},0),1,0)"
 
 
 def slice_stem_for_clips(
@@ -180,9 +194,10 @@ def remix_with_intact_bgm_and_ducked_vocals(
     bgm_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Produce final recap video with:
-    1) Intact original BGM (edited_bgm.wav) + optional external BGM music track looped cleanly throughout.
-    2) Original vocals (edited_source_vocals.wav) softly ducked during narration and raised to 1.0 when narration pauses.
-    3) Narration (narration.wav) clear on top, loudnorm to -14 LUFS / -1.5 dBTP, muxed with -c:v copy.
+    1) Intact original BGM (edited_bgm.wav) + optional external music.
+    2) In manju, original vocals only in protected dialogue windows when stems exist;
+       ordinary mode keeps soft ducking.
+    3) Narration (narration.wav) clear on top, loudnorm to -14 LUFS / -1.5 dBTP.
     """
     work = Path(work_dir).resolve()
     ffmpeg = str(task_data.get("ffmpeg") or cfg["env"]["ffmpeg"] or "ffmpeg")
@@ -193,6 +208,10 @@ def remix_with_intact_bgm_and_ducked_vocals(
     vocal_open = float(mix_cfg.get("source_vocal_open_gain", 1.0))
     narr_gain = float(mix_cfg.get("narration_gain", 1.55))
     fade_sec = float(mix_cfg.get("duck_fade_sec", 0.20))
+    manju = task_data.get("genre") == "manju"
+    if manju:
+        vocal_duck = 0.0
+        fade_sec = min(fade_sec, 0.10)
     target_lufs = float(mix_cfg.get("target_lufs", -14.0))
     true_peak = float(mix_cfg.get("true_peak_db", -1.5))
 
@@ -230,6 +249,7 @@ def remix_with_intact_bgm_and_ducked_vocals(
         open_gain=vocal_open,
         fade_sec=fade_sec,
     )
+    stem_vocal_expr = build_protected_vocal_expr(plan) if manju and has_all_stems else duck_expr
 
     total_dur = float(plan.get("total_duration") or 0)
     out_fade_start = max(0.0, total_dur - 0.35)
@@ -252,7 +272,7 @@ def remix_with_intact_bgm_and_ducked_vocals(
         subprocess.run(
             [
                 ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(edited_vocals_wav),
-                "-af", f"volume='{duck_expr}':eval=frame,afade=t=out:st={out_fade_start:.3f}:d=0.350",
+                "-af", f"volume='{stem_vocal_expr}':eval=frame,afade=t=out:st={out_fade_start:.3f}:d=0.350",
                 "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(ducked_vocals_wav),
             ],
             check=True,
@@ -284,7 +304,10 @@ def remix_with_intact_bgm_and_ducked_vocals(
             ],
             check=True,
         )
-        mode_used = "stem_duck_with_music_bgm" if ext_bgm is not None else "stem_duck_intact_bgm"
+        if manju:
+            mode_used = "stem_protected_dialogue_with_music_bgm" if ext_bgm is not None else "stem_protected_dialogue_intact_bgm"
+        else:
+            mode_used = "stem_duck_with_music_bgm" if ext_bgm is not None else "stem_duck_intact_bgm"
     else:
         # Fallback when source has no separated stems: duck full source audio smoothly instead of muting to 0
         inputs = ["-i", str(work / "edited_source.mp4"), "-i", str(narration_wav)]
@@ -341,6 +364,7 @@ def remix_with_intact_bgm_and_ducked_vocals(
     )
     return {
         "mode": mode_used,
+        "source_vocal_policy": "protected_dialogue_only" if manju and has_all_stems else "no_source_speech_during_narration" if manju else "duck_during_narration",
         "has_separated_stems": has_all_stems,
         "external_bgm_path": str(ext_bgm) if ext_bgm else None,
         "bgm_music_gain": bgm_music_gain if ext_bgm else None,

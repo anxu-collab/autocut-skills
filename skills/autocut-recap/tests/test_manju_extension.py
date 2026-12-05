@@ -35,6 +35,69 @@ def test_manju_task_persists_mode_without_changing_default(tmp_path):
     validate_manju_output_seconds(195.0)
 
 
+def test_manju_clip_brief_points_to_one_local_dialogue_index(tmp_path):
+    from lib.recap_core import build_clip_brief
+    from lib.runtime import atomic_write_json, read_json
+
+    source_dir = tmp_path / "sources" / "one"
+    source_dir.mkdir(parents=True)
+    atomic_write_json(tmp_path / "autocut_task.json", {"genre": "manju", "title": "测试", "target_minutes": 3.25})
+    atomic_write_json(tmp_path / "multi_source_manifest.json", {"sources": [{
+        "source_id": "S01", "source_path": "source.mp4", "source_work_dir": "sources/one",
+    }]})
+    cue = {"start": 1.0, "end": 2.0, "text": "原片对白"}
+    atomic_write_json(source_dir / "asr_result.json", [cue])
+    brief = read_json(build_clip_brief(tmp_path))
+    index = read_json(tmp_path / "source_dialogue_index.json")
+    assert brief["sources"][0]["cue_count"] == 1
+    assert "cues" not in brief["sources"][0]
+    assert index["sources"][0]["cues"] == [cue]
+    assert brief["source_dialogue_index"] == str(tmp_path / "source_dialogue_index.json")
+
+
+def test_manju_step2_plans_without_video_render(tmp_path, monkeypatch):
+    import step2_cut
+    from lib.runtime import atomic_write_json, read_json
+
+    task_path = tmp_path / "autocut_task.json"
+    atomic_write_json(task_path, {"genre": "manju"})
+    atomic_write_json(tmp_path / "clip_plan.json", {"clips": [{"source_id": "S01", "start": 0, "end": 8}]})
+    atomic_write_json(tmp_path / "recap_story_plan.json", {"narrative_beats": [{"id": "n1"}]})
+    monkeypatch.setattr(step2_cut, "load_task", lambda _: {"genre": "manju", "target_minutes": 3.25, "title": "测试"})
+    monkeypatch.setattr(step2_cut, "load_config", lambda _: {"recap": {"narration_group_window_sec": 90}})
+    monkeypatch.setattr(step2_cut, "validate_clip_plan", lambda _: {"clips": [{"source_id": "S01", "start": 0, "end": 8}]})
+    monkeypatch.setattr(step2_cut, "validate_story_index", lambda *_a, **_kw: None)
+    monkeypatch.setattr(step2_cut, "validate_manju_plan", lambda _: None)
+    monkeypatch.setattr(step2_cut, "validate_manju_edit_plan", lambda *_a, **_kw: None)
+    monkeypatch.setattr(step2_cut, "calibrate_voice", lambda *_a: {"characters_per_second": 4.7})
+    monkeypatch.setattr(step2_cut, "protected_audio", lambda _: [{"start": 0.0, "end": 1.0}])
+    monkeypatch.setattr(step2_cut, "build_narration_brief", lambda *_a, **_kw: tmp_path / "agent_brief_narration.json")
+    monkeypatch.setattr(step2_cut, "run_upstream_skill", lambda *_a: pytest.fail("video render must not run"))
+    monkeypatch.setattr(step2_cut, "print_json_result", lambda _: None)
+
+    def normalized(_):
+        atomic_write_json(tmp_path / "clip_plan_validated.json", {"total_duration": 195, "clips": [{"source_id": "S01"}]})
+
+    monkeypatch.setattr(step2_cut, "normalize_clip_plan_without_render", normalized)
+    assert step2_cut.main(["--task", str(task_path)]) == 0
+    assert read_json(tmp_path / "preflight_lock.json")["video_rendered"] is False
+    assert not (tmp_path / "edited_source.mp4").exists()
+
+
+def test_manju_source_vocals_only_in_protected_dialogue():
+    from lib.stem_mix import build_protected_vocal_expr
+
+    plan = {"qc": {"required_evidence": {"nodes": [
+        {"track": "audio", "occurrences": [{"start": 4.5, "end": 7.25}]},
+        {"track": "audio", "occurrences": [{"start": 20, "end": 23}]},
+    ]}}}
+    expr = build_protected_vocal_expr(plan)
+    assert "gte(t,4.500000)*lt(t,7.250000)" in expr
+    assert "gte(t,20.000000)*lt(t,23.000000)" in expr
+    with pytest.raises(ValueError, match="必保原声窗口"):
+        build_protected_vocal_expr({"qc": {}})
+
+
 def test_manju_plan_requires_creative_outputs(tmp_path):
     from lib.manju import validate_manju_plan
 
@@ -299,6 +362,8 @@ def test_manju_briefs_carry_visual_evidence_and_local_emotion_choices(tmp_path):
     narration_brief = read_json(build_narration_brief(tmp_path))
     assert narration_brief["local_emotion_presets"] == ["neutral", "sudden_notice"]
     assert narration_brief["creative_requirements"]
+    assert narration_brief["story_index"] is None
+    assert narration_brief["groups"][0]["clips"][0]["cues"] == [{"start": 1, "end": 3, "text": "哥哥？"}]
 
 
 def test_manju_brief_discovers_cosyvoice_when_task_root_is_empty(tmp_path, monkeypatch):

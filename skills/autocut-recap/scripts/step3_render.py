@@ -67,6 +67,12 @@ def main(argv=None) -> int:
     plan_validated = read_json(work_dir / "clip_plan_validated.json")
     if not plan_validated:
         raise FileNotFoundError(f"缺少 clip_plan_validated.json：{work_dir}。请先运行 step2_cut.py。")
+    preflight_lock = read_json(work_dir / "preflight_lock.json")
+    if data.get("genre") == "manju" and preflight_lock:
+        if preflight_lock.get("clip_plan_sha256") != sha256(work_dir / "clip_plan.json"):
+            raise ValueError("预排后镜头方案已变化；请先重新运行 step2_cut.py 的免渲染检查，再写解说")
+        if not (work_dir / "edited_source.mp4").is_file() and preflight_lock.get("validated_plan_sha256") != sha256(work_dir / "clip_plan_validated.json"):
+            raise ValueError("预排时间轴已变化；请先重新运行 step2_cut.py 的免渲染检查")
     if data.get("genre") == "manju":
         validate_manju_target_minutes(data["target_minutes"])
         authored_plan = read_json(work_dir / "clip_plan.json")

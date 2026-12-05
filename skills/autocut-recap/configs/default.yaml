@@ -25,8 +25,8 @@ recap:
   narration_group_window_sec: 90.0
   handoff_tolerance_sec: 0.001
   audio_mix:
-    # Keep original BGM intact throughout; duck original vocals during narration instead of muting,
-    # and raise original vocals back to full volume whenever narration pauses.
+    # Ordinary recaps keep source vocals softly ducked. Manju overrides this setting:
+    # protected source dialogue only with stems, zero source audio during narration otherwise.
     mode: stem_duck
     bgm_path: ""
     bgm_music_gain: 0.22

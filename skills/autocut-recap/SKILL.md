@@ -13,14 +13,14 @@ It takes rendered story cuts (`delivery_manifest.json` from `autocut-story`, or 
 ## Responsibility Split
 
 - **Host Agent owns (2 creative takeovers — zero external LLM API keys)**:
-  1. **Agent Takeover 1 (Cross-Episode Story Remix)**: Read the scoped episodes' dialogue and actual storyboards, index character identities and source-timed plot beats, then choose one complete conflict arc. Write a new narrated story with a grounded hook, changing stakes, a real turn and payoff or suspense ending in `recap_story_plan.json.narrative_beats`. Select only shots that prove those beats in `visual_audio_board.json` and `clip_plan.json`; map each shot to a narrative beat and keep only a few decisive original lines in `required_evidence.nodes`. Non-linear order is a creative choice, never a fixed formula or a substitute for causal clarity.
-  2. **Agent Takeover 2 (Narration-Led Storytelling)**: Read `agent_brief_narration.json` (post-cut timeline, `protected_audio` windows, real measured `voice_characters_per_second`), and write a lively `narration.json` mapped to the narrative beats. Narration must connect events across episodes, explain changing relationships and stakes, and occupy at least 60% of the finished timeline by actual TTS duration; do not overlap must-keep original dialogue.
+  1. **Agent Takeover 1 (Cross-Episode Story Remix)**: Read the locally extracted `source_dialogue_index.json` once, then inspect only relevant storyboards/footage. Index character identities and source-timed plot beats, choose one conflict arc, and write its story, shot plan and a few decisive original lines. Reuse the source analysis cache; do not rerun ASR or reread full episode logs for each revision.
+  2. **Agent Takeover 2 (Narration-Led Storytelling)**: Read the **pre-render** `agent_brief_narration.json` (normalized output timeline, protected dialogue windows, measured voice rate), then write `narration.json` before any video encoding. Narration adds causes, contrasts, a brief grounded tease or suspense; it does not translate, paraphrase or repeat lines that the selected original dialogue already says. Leave the original line its own audible window. Actual TTS speech must occupy at least 60% of the final timeline.
 - **漫剧模式 (`--genre manju`)**: Default to 3:15 and keep the finished target in 3:00–3:30; task creation and Steps 2–3 reject out-of-range targets. The two Agent takeovers remain mandatory. First build `story_index.json` with source-timed characters and plot beats for every selected episode; Step 2 and Step 3 reject a missing or incomplete index. Use [manju-mode.md](./references/manju-mode.md) to track character emotion evidence, cut causally meaningful short shots instead of joining long excerpts, revise the hook and narration for actual story beats, and label each narration segment with a supported local TTS emotion. Human editorial review and 剪映 export remain opt-in.
 - **Multi-episode ending**: Default to a source-grounded unresolved conflict, a timecoded teaser when next-episode footage exists, and one short spoken follow invitation. If no next-episode evidence exists, frame the uncertainty as a question instead of inventing a preview. Follow the ending rules in [manju-mode.md](./references/manju-mode.md); do not add a fixed corner label.
 - **Local Scripts own (deterministic media, voiceover, stem-aware mixing & 8-track export)**:
   - Title-aligned task directory creation (`<work_root>/<新标题>-解说-<uid8>/`), source SHA/stat locking, automatic `shotcut_vocals.wav` / `shotcut_background.wav` stem discovery, local `timeline_map.json` understanding, and voice speech-rate calibration (`scripts/step1_init.py`).
-  - Strict `clip_plan.json` contract validation, a manju index and edit-density gate (no continuous excerpt over 18s; about one meaningful cut per 12s), upstream `cut.py` + `shot_review.py` (`<=0.20s` flash-sliver guard), mandatory per-clip portrait framing, and post-cut narration brief assembly (`scripts/step2_cut.py`). Local OpenCV samples each selected clip, anchors a stable 9:16 crop on detected faces (or records a centre fallback when no face is visible), and writes `portrait_framing.json` with every decision. Missing OpenCV blocks the doctor/render instead of silently disabling framing. This stage runs locally without an Agent or model call.
-  - Audible-source `validate.py` + triple original-audio handoff guard (`0.001s` tolerance), local `Fun-CosyVoice3` CUDA synthesis (`tts_workers=1`, `short_video_stable`, `zero_shot`, SHA-256 voice lock), **stem-aware audio remix** (intact original BGM + optional `--bgm` music track looped cleanly underneath + original vocals softly ducked to `0.14` during narration and smoothly raised to `1.0` when narration pauses; never brutally muted), `-14 LUFS` loudnorm, title-aligned delivery (`<新标题>-解说.mp4`), and 8-track Chinese Shotcut `.mlt` export (`scripts/step3_render.py`, supports `--bgm <music>` and `--remix-only`).
+  - Strict `clip_plan.json` validation and a manju edit-density gate. For manju, `scripts/step2_cut.py` defaults to the vendored `cut.py --normalize-only`: it snaps/QCs the plan and builds the narration brief **without rendering any video**. Once the Agent has written the script, Step 3 performs the single planned cut, portrait framing, TTS and final render. `shot_review.py` still guards flash slivers; any exceptional repair must be based on a concrete QC finding. Local OpenCV records one 9:16 crop decision per clip.
+  - Audible-source handoff guard (`0.001s` tolerance), local `Fun-CosyVoice3` CUDA synthesis and stem-aware remix. In **manju**, original vocal stems are admitted only in the explicitly protected original-dialogue windows; narrator and source speech cannot compete. Original BGM remains underneath when separate stems exist. Ordinary `short_drama` retains its existing soft-duck mix. Step 3 exports the MP4 and optional Shotcut project; Jianying remains opt-in.
 
 ## Bundled Curated High-Quality Voices
 
@@ -49,6 +49,14 @@ python scripts/list_voices.py
 - Zero resident GPU daemon; `Fun-CosyVoice3` loads in-process for the TTS stage only (`tts_workers=1`) and exits immediately so the OS reclaims 100% of VRAM.
 - `require_gpu_ready()` checks `nvidia-smi` thresholds (`gpu.max_memory_mib: 6000`, `gpu.max_utilization_pct: 95`) before starting TTS.
 
+## Low-Quota Execution for Manju
+
+- Treat local ASR, cut normalization, FFmpeg and TTS as batch code. Read the cached `source_dialogue_index.json` once; do creative story selection and narration in the two Agent takeovers. Never run a new Agent turn for routine progress polling or paste full stage logs into context.
+- Default sequence: Step 1 cached source analysis → Agent story/clip plan → Step 2 plan-only QC → Agent narration and original-dialogue handoff check → Step 3 single cut/TTS/render → compact QC report. Step 2 must not encode a throwaway rough cut.
+- The manju 60% narrator-coverage gate runs immediately after TTS metadata is available, before final video assembly. A sparse draft can be revised while keeping the cut and unchanged TTS segments cached.
+- If QC finds a concrete defect, identify its exact source/time window first. For audio gain/music changes use `--remix-only`; for a narration edit reuse per-segment TTS cache; recut only when the source in/out point itself is wrong. Do not rerun all episodes, TTS segments or stages to monitor status.
+- Original dialogue and narrator are complementary tracks. Reserve complete original lines in `required_evidence.nodes`, keep narrator windows outside them, and do not restate audible lines. In manju with stems, only protected source dialogue reaches the final mix.
+
 Detailed rules and schemas:
 - Complete orchestration & audio-handoff diagram: [workflow-diagram.md](./references/workflow-diagram.md)
 - Agent creative rules for Takeovers 1 & 2: [prompts-and-rules.md](./references/prompts-and-rules.md)
@@ -67,12 +75,12 @@ flowchart TD
     DOC -->|"ready = true (exit 0)"| S1["Step 1: scripts/step1_init.py (Create Title-Aligned Dir, Local Understand, Calibrate Voice)"]
     S1 --> B1[("agent_brief_clips.json + voice_sample/measurement.json")]
 
-    B1 --> A1[["AGENT TAKEOVER 1: Write recap_story_plan.json, visual_audio_board.json, clip_plan.json"]]
-    A1 --> S2["Step 2: scripts/step2_cut.py (Validate required_evidence.nodes, Upstream cut.py + shot_review.py)"]
-    S2 --> B2[("clip_plan_validated.json + agent_brief_narration.json")]
+    B1 --> A1[["AGENT TAKEOVER 1: Read cached dialogue once; write story and clip plan"]]
+    A1 --> S2["Step 2 manju: normalize/QC plan only; no video render"]
+    S2 --> B2[("planned clip_plan_validated.json + agent_brief_narration.json")]
 
     B2 --> A2[["AGENT TAKEOVER 2: Write narration.json Obeying Voice CPS & Protected Original Audio"]]
-    A2 --> S3["Step 3: scripts/step3_render.py (Triple Handoff Guard, Fun-CosyVoice3 TTS, Assemble, 8-Track Shotcut MLT)"]
+    A2 --> S3["Step 3: one cut + portrait crop + TTS + assemble + QC"]
     S3 --> OUT[("DELIVERY: <新标题>-解说/<新标题>-解说.mp4 + <新标题>-解说.mlt + recap_delivery_manifest.json")]
 ```
 
@@ -118,7 +126,7 @@ python scripts/step1_init.py \
 
 ### Agent Takeover 1: Story Plan, Clip Selection & Must-Keep Original Dialogue
 
-1. Read `agent_brief_clips.json` and [prompts-and-rules.md](./references/prompts-and-rules.md) (§1).
+1. Read `agent_brief_clips.json` and, for `manju`, its `source_dialogue_index.json` path **once**; inspect only relevant source footage. Apply [prompts-and-rules.md](./references/prompts-and-rules.md) (§1).
    For `manju`, read [manju-mode.md](./references/manju-mode.md), check the actual storyboards/footage, and include `hook` plus each selected character emotion and its evidence in the creative files.
 2. Write three files inside `<TASK_DIR>`:
    - `recap_story_plan.json` (`{pov, spine, chapters}`)
@@ -132,11 +140,11 @@ python scripts/step1_init.py \
 python scripts/step2_cut.py --task "<TASK_PATH>"
 ```
 
-- Validates `clip_plan.json`, runs upstream `cut.py` + `shot_review.py`, and emits `agent_brief_narration.json`.
+- For `manju`, validates and snaps `clip_plan.json` with the existing `cut.py --normalize-only` path, emits `agent_brief_narration.json`, and leaves `edited_source.mp4` unrendered. Ordinary mode keeps cut-first behavior. `--render-now` is only for a deliberate legacy/repair run.
 
 ### Agent Takeover 2: Write Narration Script
 
-1. Read `agent_brief_narration.json` and [prompts-and-rules.md](./references/prompts-and-rules.md) (§2).
+1. Read `agent_brief_narration.json` **before the first video cut** and [prompts-and-rules.md](./references/prompts-and-rules.md) (§2).
    For `manju`, use the `local_emotion_presets` listed in the brief and the writing pass in [manju-mode.md](./references/manju-mode.md).
 2. Write `<TASK_DIR>/narration.json` — a JSON array of `{start, end, narration, overlaps_speech, pause_after_ms}` in edited timeline seconds. `manju` also requires an `emotion` on every segment (`neutral` or a listed local preset), with at least one expressive segment.
 3. Size each narration line using `voice_characters_per_second` (leaving breathing room) and **never overlap any `protected_audio` window** (enforced at `0.001s` tolerance).
@@ -147,7 +155,7 @@ python scripts/step2_cut.py --task "<TASK_PATH>"
 python scripts/step3_render.py --task "<TASK_PATH>" [--bgm "<INSTRUMENTAL_BGM_MP3>"] [--delivery-dir "<DELIVERY_DIR>"] [--remix-only] [--skip-shotcut]
 ```
 
-- By default (`recap.audio_mix.mode: stem_duck`), `step3_render.py` keeps original BGM (`shotcut_background.wav`) intact throughout, loops optional `--bgm` instrumental music smoothly underneath, and softly ducks original vocals (`shotcut_vocals.wav`) to `0.14` during narration while raising them back to `1.0` whenever narration pauses (`0.20s` smooth fade).
+- In `manju`, when source stems exist, `step3_render.py` keeps source BGM and plays source vocals only during protected original-dialogue windows. The narrator speaks in separate windows. Ordinary mode retains the configured `0.14` vocal duck mix.
 - Pass `--remix-only` after tweaking `configs/default.yaml` gains or switching `--bgm` to re-mix in seconds without re-running TTS.
 - Optional modules: `--editorial-review` creates a pending human review sheet; fill every check and run `python scripts/editorial_review.py --manifest "<recap_delivery_manifest.json>"` to close it. `--export-jianying` exports an editable draft through the bundled exporter; `--jianying-no-bundle-media` leaves source paths external. Both are off by default and are not required for a finished automatic recap.
 

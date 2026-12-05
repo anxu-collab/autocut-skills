@@ -211,7 +211,7 @@ def isolated_environment(extra: Optional[Dict[str, str]] = None) -> Dict[str, st
         k: v for k, v in os.environ.items()
         if not k.upper().startswith(("MIMO_", "FISH_", "INDEX_TTS_"))
     }
-    for key in ("TTS_PROVIDER", "VOICE_REF", "BGM_PATH", "SFX_DIR"):
+    for key in ("TTS_PROVIDER", "VOICE_REF", "BGM_PATH", "SFX_DIR", "RECAP_MIN_TTS_COVERAGE"):
         env.pop(key, None)
     env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     if extra:
@@ -241,6 +241,8 @@ def task_environment(task_path: Path, data: Optional[Dict[str, Any]] = None) -> 
         extra["AUTOCUT_RECAP_TTS_PYTHON"] = str(tdata["tts_python"])
     if tdata.get("numba_cache_dir"):
         extra["AUTOCUT_RECAP_NUMBA_CACHE"] = str(tdata["numba_cache_dir"])
+    if tdata.get("genre") == "manju":
+        extra["RECAP_MIN_TTS_COVERAGE"] = "0.60"
     return isolated_environment(extra)
 
 
@@ -272,6 +274,26 @@ def run_upstream_skill(
     # Host Python may hold PyYAML/Pillow in user site-packages; recap_runtime.py re-applies PYTHONNOUSERSITE=1 for voiceover.py.
     env.pop("PYTHONNOUSERSITE", None)
     run_isolated(args, cwd=SKILL_ROOT, env=env, timeout=timeout, check=True)
+
+
+def normalize_clip_plan_without_render(task_path: Path) -> None:
+    """Reuse the vendored cut planner to snap/QC clips without encoding a video."""
+    tpath = Path(task_path).expanduser().resolve()
+    data = load_task(tpath)
+    work = tpath.parent
+    manifest = work / "multi_source_manifest.json"
+    if not manifest.is_file():
+        raise FileNotFoundError(f"缺少一次性片源分析结果：{manifest}")
+    python = str(data.get("tts_python") or sys.executable)
+    args = [
+        python, str(VENDOR_RECAP_DIR / "scripts" / "cut.py"),
+        str(data["sources"][0]["path"]),
+        "--work-dir", str(work),
+        "--sources-manifest", str(manifest),
+        "--target-duration", f"{float(data['target_minutes']) * 60:g}",
+        "--normalize-only",
+    ]
+    run_isolated(args, cwd=SKILL_ROOT, env=task_environment(tpath, data), check=True)
 
 
 def calibrate_voice(task_path: Path, cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -445,17 +467,23 @@ def build_clip_brief(work_dir: Path) -> Path:
     voice_sample = read_json(work / "voice_sample" / "measurement.json") or {}
 
     sources_brief = []
+    dialogue_sources = []
+    manju = task.get("genre") == "manju"
     for src in manifest.get("sources") or []:
         folder = work / src["source_work_dir"]
         cues = read_json(folder / "asr_result.json") or []
         silence = read_json(folder / "silence_periods.json") or []
         anchors = read_json(folder / "speech_boundary_anchors.json") or {}
-        sources_brief.append({
+        dialogue_sources.append({
+            "source_id": src["source_id"],
+            "source_path": src["source_path"],
+            "cues": cues,
+        })
+        source_brief = {
             "source_id": src["source_id"],
             "source_path": src["source_path"],
             "storyboard_json": str((folder / "storyboard" / "source_storyboard.json").resolve()) if (folder / "storyboard" / "source_storyboard.json").is_file() else None,
             "cue_count": len(cues),
-            "cues": cues,
             "safe_quiet_windows": [
                 [row["start"], row["end"]] for row in silence if row.get("has_speech") is False
             ],
@@ -464,6 +492,15 @@ def build_clip_brief(work_dir: Path) -> Path:
                 for row in anchors.get("sentence_anchors", [])
                 if row.get("boundary_use") in {"verified", "unverified"}
             ],
+        }
+        if not manju:
+            source_brief["cues"] = cues
+        sources_brief.append(source_brief)
+
+    if manju:
+        atomic_write_json(work / "source_dialogue_index.json", {
+            "schema": "autocut_recap_source_dialogue_index_v1",
+            "sources": dialogue_sources,
         })
 
     target_sec = float(task.get("target_minutes", 12.0)) * 60.0
@@ -486,6 +523,7 @@ def build_clip_brief(work_dir: Path) -> Path:
         "sources": sources_brief,
     }
     if task.get("genre") == "manju":
+        brief["source_dialogue_index"] = str(work / "source_dialogue_index.json")
         brief["expected_outputs"]["story_index_json"] = str(work / "story_index.json")
         brief["creative_requirements"] = [
             "查看实际故事板/原视频；本地 vlm_analysis.json 只是镜头索引",
@@ -513,7 +551,8 @@ def build_narration_brief(work_dir: Path, group_window_sec: float = 90.0) -> Pat
         item["source_id"]: read_json(work / item["source_work_dir"] / "asr_result.json") or []
         for item in manifest.get("sources") or []
     }
-    anchors = read_json(work / "speech_boundary_anchors_output.json") or {}
+    manju = task.get("genre") == "manju"
+    anchors = {} if manju else read_json(work / "speech_boundary_anchors_output.json") or {}
     voice_sample = read_json(work / "voice_sample" / "measurement.json") or {}
     original = protected_audio(plan)
 
@@ -521,10 +560,15 @@ def build_narration_brief(work_dir: Path, group_window_sec: float = 90.0) -> Pat
     for clip in plan.get("clips") or []:
         s0, s1 = float(clip["source_start"]), float(clip["source_end"])
         bucket = int(float(clip["output_start"]) // max(1.0, group_window_sec))
-        groups_map[bucket].append({
-            **clip,
-            "cues": [row for row in cues_by_source.get(clip["source_id"], []) if row["start"] < s1 and row["end"] > s0],
-        })
+        selected_cues = [row for row in cues_by_source.get(clip["source_id"], []) if row["start"] < s1 and row["end"] > s0]
+        if manju:
+            compact_clip = {key: clip[key] for key in (
+                "source_id", "source_start", "source_end", "output_start", "output_end", "narrative_beat_id",
+            ) if key in clip}
+            compact_clip["cues"] = [{key: row[key] for key in ("start", "end", "text") if key in row} for row in selected_cues]
+            groups_map[bucket].append(compact_clip)
+        else:
+            groups_map[bucket].append({**clip, "cues": selected_cues})
 
     groups = []
     for bucket in sorted(groups_map):
@@ -553,13 +597,15 @@ def build_narration_brief(work_dir: Path, group_window_sec: float = 90.0) -> Pat
         "total_duration_sec": float(plan.get("total_duration") or 0),
         "voice_characters_per_second": voice_sample.get("characters_per_second"),
         "story": read_json(work / "recap_story_plan.json") or {},
-        "story_index": read_json(work / "story_index.json") or None,
-        "board": read_json(work / "visual_audio_board.json") or {},
+        "story_index": None if manju else read_json(work / "story_index.json") or None,
+        "board": {} if manju else read_json(work / "visual_audio_board.json") or {},
         "all_protected_audio": original,
         "groups": groups,
         "expected_output": str(work / "narration.json"),
     }
     if task.get("genre") == "manju":
+        brief["story_index_path"] = str(work / "story_index.json")
+        brief["board_path"] = str(work / "visual_audio_board.json")
         from lib.manju import emotion_preset_info
         configured_cosy = str(task.get("cosyvoice_root") or "").strip()
         explicit_cosy = Path(configured_cosy).expanduser() if configured_cosy else None
@@ -573,11 +619,11 @@ def build_narration_brief(work_dir: Path, group_window_sec: float = 90.0) -> Pat
         brief["local_emotion_presets"] = ["neutral", *sorted(emotions)]
         brief["local_emotion_note"] = "本封装的 Fun-CosyVoice3 适配器支持短段 emotion；上游通用 index-tts 提示不适用于本地漫剧模式。"
         brief["creative_requirements"] = [
-            "按剪后画面及 narrative_beats 写有故事推进的旁白，每段填写 narrative_beat_id；实际配音至少覆盖成片60%",
-            "不逐镜复述、不重复必保原声台词，让旁白跨集解释因果与关系变化",
+            "按免渲染预排时间轴及 narrative_beats 一次写好旁白，每段填写 narrative_beat_id；实际配音至少覆盖成片60%",
+            "不逐镜复述，不翻译或解释必保原声台词；该台词交给原声，旁白只补因果、反差或一句有依据的调侃",
             "先核人物称呼、事件和伏笔兑现，再删空话、重复句式并调整笑点与停顿",
             "区分原片人物情绪与解说员 emotion；严肃片段不硬加吐槽",
-            "全片锁死单一主底色 emotion（默认推荐全片统一 calm_explain），严禁逐句换情绪或高频在 neutral(zero_shot) 与多种 instruct2 间横跳；仅在不可替代的高潮转折处允许至多 1–2 次轻量切换",
+            "全片保持单一主底色 emotion（默认 calm_explain），有证据的荒唐反差可短促调侃；严禁逐句换情绪，仅在高潮转折处允许至多 1–2 次轻量切换",
             "按所选底色模式的真实语速写足连贯词句，保持相对偏快节奏，段间仅留 100–250ms 呼吸间隔，不留无声大空档；单段不超过18秒",
         ]
     brief_path = work / "agent_brief_narration.json"
