@@ -22,6 +22,18 @@ REVIEW_CHECKS = (
 )
 
 
+def validate_manju_target_minutes(minutes: float) -> None:
+    """Apply the user's 3:00–3:30 duration standard to manju recaps."""
+    if not 3.0 <= float(minutes) <= 3.5:
+        raise ValueError("漫剧解说目标时长必须在 3:00–3:30 之间")
+
+
+def validate_manju_output_seconds(seconds: float) -> None:
+    """Check the edited timeline, not only the requested target."""
+    if not 180.0 <= float(seconds) <= 210.0:
+        raise ValueError("漫剧解说实际剪辑时长必须在 3:00–3:30 之间")
+
+
 def validate_manju_plan(work_dir: Path) -> None:
     """Require both existing creative handoff files before cutting a manju task."""
     root = Path(work_dir)

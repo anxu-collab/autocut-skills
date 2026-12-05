@@ -10,7 +10,7 @@ Standalone short-drama narration recap skill (second skill in the AutoCut pipeli
 - **Triple Original-Audio Handoff Guard**: Enforces `protected_audio`, FFmpeg `original_gain` gating, and `validate_original_handoffs` (`0.001s` tolerance) so narration never tramples must-keep original dialogue.
 - **8-Track Chinese Shotcut MLT Export**: Exports editable Shotcut projects with 8 named Chinese tracks.
 - **Process & VRAM Isolation**: Every heavy stage runs inside an isolated Win32 Job Object / POSIX process group with immediate VRAM release.
-- **漫剧模式**: `step1_init.py --genre manju` requires a source-timed character/plot index, genuinely condensed short-shot editing, grounded narration and local voiceover, including short per-segment Fun-CosyVoice3 emotion presets. Human editorial review and JianYing draft are optional. See [manju-mode.md](./references/manju-mode.md).
+- **漫剧模式**: `step1_init.py --genre manju` 默认目标 3:15，任务时长限制 3:00–3:30；需要源时间码人物剧情索引、真正压缩的短镜头剪辑、解说创作和本地配音。人工复核记录与剪映草稿可选。见 [manju-mode.md](./references/manju-mode.md)。
 
 ## Quick Start
 

@@ -19,7 +19,7 @@ from lib.recap_core import (
     validate_clip_plan,
 )
 from lib.runtime import load_config, print_json_result, read_json
-from lib.manju import validate_manju_edit_plan, validate_manju_plan, validate_story_index
+from lib.manju import validate_manju_edit_plan, validate_manju_output_seconds, validate_manju_plan, validate_manju_target_minutes, validate_story_index
 
 
 def main(argv=None) -> int:
@@ -38,6 +38,7 @@ def main(argv=None) -> int:
     # Enforce strict clip_plan contract (source_id + non-empty required_evidence.nodes audio)
     clip_plan = validate_clip_plan(work_dir)
     if data.get("genre") == "manju":
+        validate_manju_target_minutes(data["target_minutes"])
         validate_manju_plan(work_dir)
         validate_story_index(work_dir, selected_source_ids={c["source_id"] for c in clip_plan["clips"]})
         validate_manju_edit_plan(clip_plan)
@@ -51,6 +52,8 @@ def main(argv=None) -> int:
     validated = read_json(work_dir / "clip_plan_validated.json")
     if not validated:
         raise RuntimeError(f"上游粗剪未产出 clip_plan_validated.json：{work_dir}")
+    if data.get("genre") == "manju":
+        validate_manju_output_seconds(validated.get("total_duration"))
     framing = read_json(work_dir / "portrait_framing.json")
     if not framing or len(framing.get("decisions") or []) != len(validated.get("clips") or []):
         raise RuntimeError("逐镜头竖屏构图记录缺失或片段数不一致，不能继续写旁白")

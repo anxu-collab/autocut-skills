@@ -2,6 +2,8 @@
 
 `python scripts/step1_init.py ... --genre manju` 只扩展现有三步流程。人物与剧情索引、解说创作、本地配音和实质性选镜剪辑是必选；人工复核记录和剪映草稿是可选。普通 `short_drama` 任务继续使用原规则。借鉴 [zenstory-ai/video-recap-skills](https://github.com/zenstory-ai/video-recap-skills) 的剪后写旁白与成片复核方法；本地 `vendor/video-recap` 已包含相关基础代码，不把上游新功能当成自动接入。
 
+漫剧单条默认目标 **3:15**，允许范围 **3:00–3:30**；Step 1 建任务、Step 2 剪辑和 Step 3 渲染都会检查目标范围。实际成片仍须用媒体探针验收，不能只看目标参数。
+
 ## 接管 1：人物情绪与故事选镜
 
 读取全部 `sources[].cues`，查看简报中的故事板路径和必要的原视频片段。当前 `vlm_analysis.json` 是本地切镜索引，不能独自证明人物身份、动作或表情。把每个入选片段的人物情绪写进 `visual_audio_board.json` 的 `character_emotion`，并在 `emotion_evidence` 写明可见动作、表情或原声对白；身份不确定时用关系称呼，不能虚构内心活动。

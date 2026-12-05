@@ -154,6 +154,9 @@ def create_task(
     minutes = float(target_minutes)
     if not math.isfinite(minutes) or minutes <= 0:
         raise ValueError("目标时长必须大于 0 分钟")
+    if genre == "manju":
+        from lib.manju import validate_manju_target_minutes
+        validate_manju_target_minutes(minutes)
 
     title = title_override.strip() or str(sources_info.get("title") or "").strip()
     fallback_stem = Path(sources_info["media"][0]).parent.name if sources_info.get("media") else "recap"

@@ -21,9 +21,18 @@ def test_manju_task_persists_mode_without_changing_default(tmp_path):
     info = {"title": "漫剧测试", "media": [src], "timeline_maps": {}}
     cfg = load_config()
     normal = create_task(work_root=tmp_path, sources_info=info, target_minutes=1, voice="V027", cfg=cfg)
-    manju = create_task(work_root=tmp_path, sources_info=info, target_minutes=1, voice="V027", cfg=cfg, genre="manju")
+    manju = create_task(work_root=tmp_path, sources_info=info, target_minutes=3.25, voice="V027", cfg=cfg, genre="manju")
     assert load_task(normal)["genre"] == "short_drama"
     assert load_task(manju)["genre"] == "manju"
+    assert load_task(manju)["target_minutes"] == 3.25
+    for minutes in (2.99, 3.51):
+        with pytest.raises(ValueError, match="3:00–3:30"):
+            create_task(work_root=tmp_path, sources_info=info, target_minutes=minutes, voice="V027", cfg=cfg, genre="manju")
+    from lib.manju import validate_manju_output_seconds
+    for seconds in (179.9, 210.1):
+        with pytest.raises(ValueError, match="实际剪辑时长"):
+            validate_manju_output_seconds(seconds)
+    validate_manju_output_seconds(195.0)
 
 
 def test_manju_plan_requires_creative_outputs(tmp_path):

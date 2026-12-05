@@ -30,7 +30,7 @@ from lib.runtime import (
 )
 from lib.shotcut_recap import export_shotcut
 from lib.stem_mix import remix_with_intact_bgm_and_ducked_vocals
-from lib.manju import emotion_preset_info, prepare_editorial_review, validate_manju_edit_plan, validate_manju_narration, validate_manju_tts_output, validate_story_index
+from lib.manju import emotion_preset_info, prepare_editorial_review, validate_manju_edit_plan, validate_manju_narration, validate_manju_output_seconds, validate_manju_target_minutes, validate_manju_tts_output, validate_story_index
 from lib.optional_exports import export_jianying
 
 
@@ -68,6 +68,7 @@ def main(argv=None) -> int:
     if not plan_validated:
         raise FileNotFoundError(f"缺少 clip_plan_validated.json：{work_dir}。请先运行 step2_cut.py。")
     if data.get("genre") == "manju":
+        validate_manju_target_minutes(data["target_minutes"])
         authored_plan = read_json(work_dir / "clip_plan.json")
         validate_manju_edit_plan(authored_plan)
         validate_story_index(work_dir, selected_source_ids={c["source_id"] for c in authored_plan["clips"]})
@@ -151,6 +152,8 @@ def main(argv=None) -> int:
     final_qc = read_json(work_dir / "final_qc.json") or {}
     voice_binding = read_json(work_dir / "autocut_voice.json") or data.get("voice_binding") or {}
     timeline_doc = read_json(work_dir / "timeline.json") or {}
+    if data.get("genre") == "manju":
+        validate_manju_output_seconds(timeline_doc.get("duration"))
 
     manifest = {
         "schema": "autocut_recap_delivery_v1",

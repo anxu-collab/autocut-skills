@@ -37,7 +37,7 @@ def main(argv=None) -> int:
     parser.add_argument("--start", type=int, default=None, help="Optional start story number when using --media-dir")
     parser.add_argument("--end", type=int, default=None, help="Optional end story number when using --media-dir")
     parser.add_argument("--title", default="", help="Optional explicit series title override (defaults to manifest series.title)")
-    parser.add_argument("--target-minutes", type=float, default=None, help="Target recap duration in minutes (default: 12.0)")
+    parser.add_argument("--target-minutes", type=float, default=None, help="Target recap duration in minutes (manju default: 3.25; standard default: 12.0)")
     parser.add_argument("--voice", default="", help="Voice ID or unique prefix (default: USER_初见玫瑰_参考人声_20261203)")
     parser.add_argument("--genre", choices=["short_drama", "manju"], default=None, help="Optional animated-drama creative mode; default short_drama")
     parser.add_argument("--skip-calibrate", action="store_true", help="Skip voice speech-rate calibration in Step 1")
@@ -64,7 +64,9 @@ def main(argv=None) -> int:
                 start=args.start,
                 end=args.end,
             )
-        target_minutes = args.target_minutes if args.target_minutes is not None else float(cfg["recap"].get("target_minutes", 12.0))
+        default_minutes = (cfg["recap"].get("manju_target_minutes", 3.25) if args.genre == "manju"
+                           else cfg["recap"].get("target_minutes", 12.0))
+        target_minutes = args.target_minutes if args.target_minutes is not None else float(default_minutes)
         task_path = create_task(
             work_root=Path(args.work_root),
             sources_info=sources_info,
