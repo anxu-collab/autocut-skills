@@ -9,6 +9,8 @@ Required fields consumed by `scripts/step1_init.py`:
 - `outputs[].video.path`: Rendered story cut MP4 path.
 - `outputs[].files.timeline_map_json`: Dialogue timing map (`total_target_sec`, `cues[].{target_start_sec, target_end_sec, text}`).
 
+Alternative `--media-dir` input discovers `story_NNN.mp4`; `--batch-work` locates each matching `output_NNN/timeline/timeline_map.json` (also under `main_new`). An arbitrary MP4 filename or a lone MP4 without a matching dialogue map is not a supported direct input. Source and map times are in source seconds.
+
 ## 2. Task Lock: `autocut_task.json` (`schema: autocut_recap_task_v1`)
 
 Written by `step1_init.py` inside `<work_root>/<新标题>-解说-<uid8>/`:
@@ -20,6 +22,7 @@ Written by `step1_init.py` inside `<work_root>/<新标题>-解说-<uid8>/`:
   "sources": [{"path": "...", "size": 123456, "mtime_ns": 1700000000}],
   "timeline_maps": {"<video_abs_path>": "<timeline_map_abs_path>"},
   "target_minutes": 12.0,
+  "tts_speed": 1.13,
   "voice": "USER_初见玫瑰_参考人声_20261203",
   "voice_binding": {
     "provider": "Fun-CosyVoice3",
@@ -34,12 +37,17 @@ Written by `step1_init.py` inside `<work_root>/<新标题>-解说-<uid8>/`:
   "ffprobe": "ffprobe"
 }
 ```
+This example is `short_drama`; manju defaults to an advisory 3.0 minutes. `tts_speed` is captured from merged configuration at task creation and, when present, overrides the engine preset speed on synthesis; resumed tasks retain their stored value. The binding's `preset` and `mode` describe the task baseline, while a manju segment's `emotion` selects its local `instruct2` preset. `reference_sha256` validates the reference file, not synthesized quality.
 
 ## 3. Agent Takeover 1 Outputs
 
 For `manju`, Step 1 writes `source_dialogue_index.json` from the cached per-source `asr_result.json` files. `agent_brief_clips.json` carries its path and per-source counts/quiet windows instead of repeating all dialogue cues. The Agent reads the index once and authors the story and clip plan without another extraction.
 
+`safe_quiet_windows` are source-time candidate pauses for selecting cut boundaries and dialogue handoffs, subject to checking the dialogue evidence. They do not constrain the entire clip: a clip may contain protected original dialogue. These windows are evidence and suggestions, not a guarantee of silent audio or a mandatory boundary for every cut.
+
 With `--genre manju`, `recap_story_plan.json` also requires `hook` and at least four `narrative_beats[]` with unique `id`, `role`, `summary`, and `index_beat_ids[]`. Roles include a hook, a turn, and a payoff or cliffhanger. Required `story_index.json` has `schema: autocut_recap_story_index_v1`, nonempty `characters[].{name,aliases,evidence[]}` and nonempty `beats[].{id,source_id,start,end,summary,kind}`; each evidence span uses a real source and SOURCE timeline seconds. Each scoped source needs a plot beat. The edit gate rejects continuous original excerpts over 18 seconds (including adjacent split clips) and an average clip length over 12 seconds. Around three minutes is advice; narrator coverage is measured, not forced to a percentage.
+
+Coverage calculation currently sums raw `tts_meta.json.segments[].audio_duration` and divides by the validated planned timeline duration. It is an internal diagnostic, not an exact measurement of final audible occupancy after tempo changes; no fixed lower or upper percentage is imposed, but actual narration must be nonempty. Retain useful dialogue and assess pacing by story type.
 
 Before any `clip_plan.json`, author `story_script.json` in story order:
 ```json
@@ -115,3 +123,4 @@ Written by `step3_render.py` into `<delivery_dir>/recap_delivery_manifest.json`:
 - `files`: Paths to `task_json`, `clip_plan_validated_json`, `narration_json`, `timeline_json`, `final_qc_json`, `audible_source_evidence_json`, `shotcut_mlt`; manju also records `story_script_json` and `story_voice_measurement_json`
 - Additional paths when present: `narration_wav`, `subtitle_srt`, `subtitle_ass`, optional `editorial_review_json` and `jianying_draft`. For `manju`, `story_index_json` is required. The latter two are opt-in and never required for automatic recap MP4 delivery.
 - `final_qc`: Upstream QC verification summary
+- `audio_mix` describes the actual mix when produced. With all separated stems, manju limits source vocals to protected dialogue and retains the separate source background. If any stem is missing, the entire mixed source track is muted during narration and restored outside it; original background also disappears in those windows. Optional external music is independent. Transitions use a short fade; listen for overlap at handoffs.

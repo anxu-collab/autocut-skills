@@ -24,7 +24,7 @@ It takes rendered story cuts (`delivery_manifest.json` from `autocut-story`, or 
 
 ## Bundled Curated High-Quality Voices
 
-To guarantee high-quality human narration on any machine without bloating the skill archive, `autocut-recap` bundles **5 AutoCut-verified curated narration voices** under `voices/` with SHA-256 integrity checks, and automatically merges all additional voices from local `Fun-CosyVoice3/app/voices.yaml` (e.g. `V001`–`V051`):
+`autocut-recap` bundles **5 curated narration references** under `voices/` with SHA-256 integrity checks, and automatically merges additional voices from local `Fun-CosyVoice3/app/voices.yaml` (e.g. `V001`–`V051`). Actual synthesized voice quality requires listening:
 
 | Voice ID (prefix accepted) | Role | Preset (locked) | Notes |
 |---|---|---|---|
@@ -39,21 +39,21 @@ List all bundled + local voices at any time:
 python scripts/list_voices.py
 ```
 
-- **Preset Safety Policy**: Ordinary narration stays on `short_video_stable` (`zero_shot`, `speed=1.0`, `sentence_gap_ms=160`). In `manju` mode only, a short segment with a local `emotion` label uses Fun-CosyVoice3's existing emotion preset (`instruct2`) with the same voice reference; a `neutral` segment stays on `short_video_stable`. The wrapper rejects emotion segments over 18s. Listen for instruction leakage or changed timbre before accepting an emotional take; never use `product_explain` on long narration.
-  The current `calm_explain` narrator tone is the user-reviewed quick, bright, mischievous delivery: lift briefly on a source-grounded contrast, pop a short teasing word, then end cleanly without a sigh or drawn-out tail. Keep `tts_speed=1.13`. The bundled default reference WAV is `voices/USER_chujian_reference.wav`; its SHA-256 is locked in `voices/catalog.yaml`.
+- **Preset Safety Policy**: Task-level `voice.preset` records `short_video_stable` (`zero_shot`) as the baseline, not the actual preset of every segment. In `manju`, a non-neutral local `emotion` uses the corresponding `instruct2` preset with the same voice reference; `neutral` uses the baseline. The wrapper rejects emotion segments over 18s. Listen for instruction leakage or changed timbre before accepting an emotional take; never use `product_explain` on long narration.
+  The current `calm_explain` narrator tone is the user-reviewed quick, bright, mischievous delivery: lift briefly on a source-grounded contrast, pop a short teasing word, then end cleanly without a sigh or drawn-out tail. New tasks take `tts_speed` from the merged config (currently 1.13) and persist it in `autocut_task.json`; the stored task value is passed to the engine on resume. If absent, the engine preset default applies. The preset's nominal 1.0 is overridden by an explicit task speed. The bundled default reference WAV is `voices/USER_chujian_reference.wav`; its SHA-256 checks reference file identity and integrity, not generated voice quality. Listen to the actual output.
 - **Portability Guarantee**: Even if a target machine's `Fun-CosyVoice3` installation does not have `V027`/`V047`/`V050`/`V051` in its `app/voices.yaml`, `stage_adapter.py` automatically registers the bundled reference WAV + `reference_text` in-memory for the short-lived TTS subprocess.
 
 ## GPU Resource Policy (On-Demand & Immediate Release)
 
 - Every heavy stage (`calibrate_voice`, `voiceover.py`, `assemble.py`) runs inside `lib/runtime.py::run_isolated` (Windows `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` / POSIX `start_new_session` + `killpg`).
-- Zero resident GPU daemon; `Fun-CosyVoice3` loads in-process for the TTS stage only (`tts_workers=1`) and exits immediately so the OS reclaims 100% of VRAM.
+- No resident TTS GPU daemon; `Fun-CosyVoice3` loads in the TTS subprocess (`tts_workers=1`), which exits after inference. The OS and driver reclaim its resources; exact reported free VRAM depends on the environment and other processes.
 - `require_gpu_ready()` checks `nvidia-smi` thresholds (`gpu.max_memory_mib: 6000`, `gpu.max_utilization_pct: 95`) before starting TTS.
 
 ## Low-Quota Execution for Manju
 
 - Treat local ASR, cut normalization, FFmpeg and TTS as batch code. Read the cached `source_dialogue_index.json` once; do creative story selection and narration in the two Agent takeovers. Never run a new Agent turn for routine progress polling or paste full stage logs into context.
 - Default sequence: Step 1 cached source analysis → Agent writes untimed story and chosen original lines → `step_story_voice.py` measures local TTS → Agent jointly arranges text/dialogue/visuals → Step 2 plan-only QC → Step 3 single cut/assembly → compact QC report. Step 2 must not encode a throwaway rough cut.
-- Measure narrator coverage for the report, but never insert filler to reach a fixed percentage. Keep original dialogue when it carries the moment better than narration.
+- Measure narrator coverage as an internal diagnostic, but never insert filler to reach a fixed percentage. Keep original dialogue when it carries the moment better than narration.
 - If QC finds a concrete defect, identify its exact source/time window first. For audio gain/music changes use `--remix-only`; for a narration edit reuse per-segment TTS cache; recut only when the source in/out point itself is wrong. Do not rerun all episodes, TTS segments or stages to monitor status.
 - Original dialogue and narrator are complementary tracks. Reserve complete original lines in `required_evidence.nodes`, keep narrator windows outside them, and do not restate audible lines. In manju with stems, only protected source dialogue reaches the final mix.
 
@@ -123,6 +123,7 @@ python scripts/step1_init.py \
 
 - Creates `<WORK_ROOT>/<新标题>-解说-<uid8>/` aligned to `series.title` from `delivery_manifest.json`.
 - Emits `task_path` (`autocut_task.json`) and `agent_brief_clips_path` (`agent_brief_clips.json`).
+- Directory input is also supported: `python scripts/step1_init.py --media-dir "<STORY_DIR>" --batch-work "<BATCH_WORK>" --work-root "<WORK_ROOT>" --genre manju --title "<TITLE>"`. It discovers `story_NNN.mp4` and the matching `output_NNN/timeline/timeline_map.json` beneath `BATCH_WORK` or `BATCH_WORK/main_new`. This interface does not accept an arbitrary single MP4 path; a valid matching dialogue timeline is required.
 
 ### Manju: Write the Story Before Shots
 
@@ -155,6 +156,7 @@ python scripts/step3_render.py --task "<TASK_PATH>" [--bgm "<INSTRUMENTAL_BGM_MP
 ```
 
 - In `manju`, when source stems exist, `step3_render.py` keeps source BGM and plays source vocals only during protected original-dialogue windows. The narrator speaks in separate windows. Ordinary mode retains the configured `0.14` vocal duck mix.
+- If any source lacks separate stems, manju uses the mixed original track: its gain falls to zero during narration (with a short transition), so original music also drops out; outside narration the original mix returns. Optional external BGM can fill that gap. Check the handoffs by listening.
 - Pass `--remix-only` after tweaking `configs/default.yaml` gains or switching `--bgm` to re-mix in seconds without re-running TTS.
 - Optional modules: `--editorial-review` creates a pending human review sheet; fill every check and run `python scripts/editorial_review.py --manifest "<recap_delivery_manifest.json>"` to close it. `--export-jianying` exports an editable draft through the bundled exporter; `--jianying-no-bundle-media` leaves source paths external. Both are off by default and are not required for a finished automatic recap.
 
@@ -162,7 +164,7 @@ python scripts/step3_render.py --task "<TASK_PATH>" [--bgm "<INSTRUMENTAL_BGM_MP
 
 Before reporting completion to the user, verify `recap_delivery_manifest.json`:
 1. `video.path` (`<新标题>-解说.mp4`) exists with valid `sha256` and `duration_sec > 0`.
-2. `voice.voice_id` and `voice.preset == "short_video_stable"` match the chosen voice with verified `reference_sha256`.
+2. `voice.voice_id` and the task-level baseline `voice.preset == "short_video_stable"` match the chosen voice; verify `reference_sha256` for reference integrity. Check segment emotion metadata and listen to the generated audio for tone, clarity and voice consistency.
 3. `files.audible_source_evidence_json` and `files.final_qc_json` exist.
    Confirm the task's `portrait_framing.json` has one recorded crop decision per validated clip. A `center_no_face` decision is an explicit fallback, not a claim that a subject was tracked.
 4. `files.shotcut_mlt` (`<新标题>-解说.mlt`) exists (unless `--skip-shotcut`) with all 8 Chinese tracks (`解说画面`, `原片声音`, `解说旁白`, `旁白字幕`, `原声字幕`, `辅助字幕`, `辅助声音`, `备用声音`).
