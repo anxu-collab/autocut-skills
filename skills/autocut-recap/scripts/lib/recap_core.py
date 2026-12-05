@@ -483,10 +483,13 @@ def build_clip_brief(work_dir: Path) -> Path:
         "sources": sources_brief,
     }
     if task.get("genre") == "manju":
+        brief["expected_outputs"]["story_index_json"] = str(work / "story_index.json")
         brief["creative_requirements"] = [
             "查看实际故事板/原视频；本地 vlm_analysis.json 只是镜头索引",
+            "先建带源时间码的跨集人物与剧情索引；入选原集都要有剧情节点",
             "在 recap_story_plan.json 写有证据的 hook、主线因果与叙述视角",
             "在 visual_audio_board.json 为入选片段写 character_emotion 与 emotion_evidence",
+            "只取推动剧情的短镜头；单段连续原片不超过18秒，约每12秒至少一次有意义的剪辑",
             "保留关键原声台词，笑点来自原片行为或真实反差",
         ]
     brief_path = work / "agent_brief_clips.json"

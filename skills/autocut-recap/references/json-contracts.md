@@ -37,7 +37,12 @@ Written by `step1_init.py` inside `<work_root>/<新标题>-解说-<uid8>/`:
 
 ## 3. Agent Takeover 1 Outputs
 
-With `--genre manju`, `recap_story_plan.json` also requires `hook`; every `visual_audio_board.json.clips[]` needs `character_emotion` and `emotion_evidence`. These record source-character emotion, separate from narrator voice performance. Optional `story_index.json` has `schema: autocut_recap_story_index_v1`, `characters[].{name,aliases,evidence[]}` and `beats[].{source_id,start,end,summary,kind}`; each evidence span uses a real `source_id` and SOURCE timeline seconds.
+With `--genre manju`, `recap_story_plan.json` also requires `hook`; every `visual_audio_board.json.clips[]` needs `character_emotion` and `emotion_evidence`. These record source-character emotion, separate from narrator voice performance. Required `story_index.json` has `schema: autocut_recap_story_index_v1`, nonempty `characters[].{name,aliases,evidence[]}` and nonempty `beats[].{source_id,start,end,summary,kind}`; each evidence span uses a real `source_id` and SOURCE timeline seconds. Every source selected by `clip_plan.json` needs a plot beat. The manju edit gate rejects continuous original excerpts over 18 seconds (including adjacent split clips) and an average clip length over 12 seconds.
+
+- `story_index.json`:
+  ```json
+  {"schema": "autocut_recap_story_index_v1", "characters": [{"name": "主角", "aliases": [], "evidence": [{"source_id": "S01", "start": 10.2, "end": 12.5}]}], "beats": [{"source_id": "S01", "start": 10.2, "end": 17.2, "summary": "主角发现被隐瞒的线索", "kind": "turn"}]}
+  ```
 
 - `recap_story_plan.json`:
   ```json
@@ -45,14 +50,14 @@ With `--genre manju`, `recap_story_plan.json` also requires `hook`; every `visua
   ```
 - `visual_audio_board.json`:
   ```json
-  {"clips": [{"source_id": "S01", "start": 10.2, "end": 52.1, "reason": "先立冲突"}], "protected_dialogue": [...]}
+  {"clips": [{"source_id": "S01", "start": 10.2, "end": 17.2, "reason": "先立冲突"}], "protected_dialogue": [...]}
   ```
 - `clip_plan.json`:
   ```json
   {
-    "target_duration": 720.0,
+    "target_duration": 300.0,
     "clips": [
-      {"source_id": "S01", "start": 10.2, "end": 52.1, "reason": "先立冲突"}
+      {"source_id": "S01", "start": 10.2, "end": 17.2, "reason": "先立冲突"}
     ],
     "required_evidence": {
       "nodes": [
@@ -61,8 +66,8 @@ With `--genre manju`, `recap_story_plan.json` also requires `hook`; every `visua
           "source_id": "S01",
           "track": "audio",
           "source": "<source_path>",
-          "start": 20.1,
-          "end": 24.7,
+          "start": 12.1,
+          "end": 14.7,
           "content": "当场拒绝"
         }
       ],
@@ -95,5 +100,5 @@ Written by `step3_render.py` into `<delivery_dir>/recap_delivery_manifest.json`:
 - `voice`: Locked `Fun-CosyVoice3` voice binding (`voice_id`, `preset`, `reference_sha256`)
 - `video`: `{path, sha256, size_bytes, duration_sec, canvas}`
 - `files`: Paths to `task_json`, `clip_plan_validated_json`, `narration_json`, `timeline_json`, `final_qc_json`, `audible_source_evidence_json`, `shotcut_mlt`
-- Additional paths when present: `story_index_json`, `narration_wav`, `subtitle_srt`, `subtitle_ass`, optional `editorial_review_json` and `jianying_draft`. The latter two are opt-in and never required for automatic recap MP4 delivery.
+- Additional paths when present: `narration_wav`, `subtitle_srt`, `subtitle_ass`, optional `editorial_review_json` and `jianying_draft`. For `manju`, `story_index_json` is required. The latter two are opt-in and never required for automatic recap MP4 delivery.
 - `final_qc`: Upstream QC verification summary

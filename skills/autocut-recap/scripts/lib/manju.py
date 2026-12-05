@@ -1,4 +1,4 @@
-"""Opt-in animated-drama creative contracts and human editorial review."""
+"""Animated-drama creative contracts and optional human editorial review."""
 from __future__ import annotations
 
 import math
@@ -114,19 +114,20 @@ def _check_evidence(row: Any, source_ids: set[str], label: str) -> None:
         raise ValueError(f"{label} 的时间范围无效")
 
 
-def validate_story_index(work_dir: Path) -> Optional[Dict[str, Any]]:
-    """Validate an optional Agent-authored cross-episode index against real source IDs."""
+def validate_story_index(work_dir: Path, *, selected_source_ids: Optional[set[str]] = None) -> Dict[str, Any]:
+    """Require a source-grounded character and plot index for animated-drama recaps."""
     root = Path(work_dir)
     path = root / "story_index.json"
     if not path.is_file():
-        return None
+        raise FileNotFoundError(f"漫剧解说必须先建立 story_index.json 人物与剧情索引：{path}")
     doc = read_json(path)
     manifest = read_json(root / "multi_source_manifest.json") or {}
     source_ids = {s.get("source_id") for s in manifest.get("sources") or [] if isinstance(s, dict)}
     if not isinstance(doc, dict) or doc.get("schema") != "autocut_recap_story_index_v1":
         raise ValueError("story_index.json 的 schema 必须为 autocut_recap_story_index_v1")
-    if not isinstance(doc.get("characters"), list) or not isinstance(doc.get("beats"), list):
-        raise ValueError("story_index.json 需要 characters 和 beats 数组")
+    if (not isinstance(doc.get("characters"), list) or not doc["characters"]
+            or not isinstance(doc.get("beats"), list) or not doc["beats"]):
+        raise ValueError("story_index.json 需要非空的 characters 和 beats 数组")
     names: set[str] = set()
     for i, char in enumerate(doc["characters"], 1):
         if not isinstance(char, dict) or not isinstance(char.get("name"), str) or not char["name"].strip():
@@ -148,7 +149,42 @@ def validate_story_index(work_dir: Path) -> Optional[Dict[str, Any]]:
         _check_evidence(beat, source_ids, f"剧情节点 {i}")
         if not isinstance(beat.get("summary"), str) or not beat["summary"].strip():
             raise ValueError(f"剧情节点 {i} 缺少 summary")
+    if selected_source_ids:
+        indexed = {beat["source_id"] for beat in doc["beats"]}
+        missing = selected_source_ids - indexed
+        if missing:
+            raise ValueError(f"story_index.json 缺少入选原集的剧情节点：{sorted(missing)}")
     return doc
+
+
+def validate_manju_edit_plan(clip_plan: Dict[str, Any]) -> None:
+    """Reject long continuous excerpts that amount to joining episodes with narration."""
+    clips = clip_plan.get("clips") if isinstance(clip_plan, dict) else None
+    if not isinstance(clips, list) or not clips:
+        raise ValueError("漫剧解说需要非空的 clip_plan.json clips")
+    total = 0.0
+    run_source = None
+    run_end = 0.0
+    run_length = 0.0
+    for i, clip in enumerate(clips, 1):
+        if not isinstance(clip, dict) or not isinstance(clip.get("reason"), str) or not clip["reason"].strip():
+            raise ValueError(f"第 {i} 个漫剧镜头缺少剧情取舍 reason")
+        start, end = float(clip["start"]), float(clip["end"])
+        duration = end - start
+        total += duration
+        if duration > 18.0 + 1e-6:
+            raise ValueError(f"第 {i} 个镜头连续保留 {duration:.2f}s；漫剧解说需剪成不超过 18s 的叙事镜头")
+        if clip["source_id"] == run_source and 0 <= start - run_end <= 0.5:
+            run_length += end - run_end
+        else:
+            run_length = duration
+        if run_length > 18.0 + 1e-6:
+            raise ValueError(f"第 {i} 个镜头与前镜头连续取自原片 {run_length:.2f}s，不能靠拆行伪装剪辑")
+        run_source = clip["source_id"]
+        run_end = end
+    min_clips = max(3, math.ceil(total / 12.0))
+    if len(clips) < min_clips:
+        raise ValueError(f"漫剧解说选镜过疏：{total:.1f}s 仅 {len(clips)} 段，至少需要 {min_clips} 段有剧情取舍的镜头")
 
 
 def prepare_editorial_review(work_dir: Path, *, video_path: Path, video_sha256: str = "") -> Path:

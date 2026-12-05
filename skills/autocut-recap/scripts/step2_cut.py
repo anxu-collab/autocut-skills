@@ -19,7 +19,7 @@ from lib.recap_core import (
     validate_clip_plan,
 )
 from lib.runtime import load_config, print_json_result, read_json
-from lib.manju import validate_manju_plan, validate_story_index
+from lib.manju import validate_manju_edit_plan, validate_manju_plan, validate_story_index
 
 
 def main(argv=None) -> int:
@@ -35,12 +35,12 @@ def main(argv=None) -> int:
     data = load_task(task_path)
     work_dir = task_path.parent
 
+    # Enforce strict clip_plan contract (source_id + non-empty required_evidence.nodes audio)
+    clip_plan = validate_clip_plan(work_dir)
     if data.get("genre") == "manju":
         validate_manju_plan(work_dir)
-        validate_story_index(work_dir)
-
-    # Enforce strict clip_plan contract (source_id + non-empty required_evidence.nodes audio)
-    validate_clip_plan(work_dir)
+        validate_story_index(work_dir, selected_source_ids={c["source_id"] for c in clip_plan["clips"]})
+        validate_manju_edit_plan(clip_plan)
 
     # Ensure voice calibration exists before narration writing
     voice_sample = calibrate_voice(task_path, cfg)
