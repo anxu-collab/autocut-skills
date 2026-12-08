@@ -1,0 +1,89 @@
+# autocut-recap v2 制作规则（权威设计：references/design-v2/01-environment-and-rules.md §2）
+# 本文件是规则快照（rules_snapshot）的唯一来源；任务创建时完整复制进 task.yaml。
+# 注意：duration 段只有 tolerance_ratio，没有默认目标时长；
+# 唯一生效的目标时长是 task.settings.target_duration_sec（默认 180 秒只是创建时的初始值）。
+
+schema_version: 1
+
+duration:
+  tolerance_ratio: 0.10
+
+narration:
+  coverage_threshold: 0.70
+  coverage_operator: gt
+
+  # 对正式旁白音频使用固定版本的语音活动检测。
+  # 检测器版本及参数进入测量缓存指纹。
+  speaking_measurement: speech_activity_intervals
+
+arrangement:
+  video_speed_range: [0.90, 1.15]
+  source_handoff_gap_sec: 0.10
+
+  protect_original_audio: true
+  protect_key_actions: true
+  protect_lip_sync: true
+
+mixing:
+  source_audio_mode: prefer_existing_stems
+
+  narration_gain: 1.0
+  original_dialogue_gain: 1.0
+  source_other_gain: 0.0
+
+  # 仅在存在独立背景分轨时生效。
+  source_background_gain: 0.0
+
+  # settings.bgm_path 有值时使用；bgm_gain 是无人声段的基准音量。
+  # 素材先按实测 RMS 归一到 bgm_target_rms_db，再乘 bgm_gain 与下压包络。
+  bgm_gain: 0.22
+  bgm_target_rms_db: -20.0
+  bgm_narration_gain: 0.12
+  bgm_original_gain: 0.05
+  handoff_fade_sec: 0.10
+
+  # 混音母线限幅天花板（线性值）。amix 不归一，旁白与原声叠加会冲过 0 dBFS，
+  # 不压就会在 AAC 编码器里硬削，真峰守不住 -0.5 dBTP。0.80 约 -1.9 dBFS。
+  mix_peak_ceiling: 0.80
+
+revision:
+  max_agent_retries_per_unit: 2
+  preserve_last_valid_delivery: true
+
+output:
+  aspect_ratio: "9:16"
+  width: 1080
+  height: 1920
+  fps: 30
+
+  burn_subtitles: true
+  export_srt: true
+  include_kept_original_dialogue_subtitles: true
+
+  hard_subtitle_policy: per_shot_local_blur
+
+qc:
+  min_black_duration_sec: 0.08
+  black_pixel_threshold: 0.10
+  max_black_duration_sec: 0.50
+  max_black_total_sec: 0.75
+  flash_scene_score: 0.95
+  flash_frame_diff: 24.0
+  flash_return_diff: 6.0
+  flash_window_frames: 5
+  flash_before_frames: 2
+  max_flash_frames: 2
+  silence_noise_db: -45.0
+  min_silence_duration_sec: 1.0
+  max_silence_duration_sec: 2.50
+  max_silence_total_sec: 3.50
+  loudness_min_lufs: -24.0
+  loudness_max_lufs: -6.0
+  max_true_peak_dbtp: -0.5
+  max_stream_gap_sec: 0.10
+
+preview:
+  width: 540
+  height: 960
+  reuse_formal_audio: true
+  reuse_composition_and_subtitles: true

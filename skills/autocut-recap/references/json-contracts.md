@@ -1,126 +1,74 @@
-# AutoCut Recap — JSON Contracts
+# AutoCut Recap — Artifact Contracts (v2)
 
-## 1. Input: `delivery_manifest.json` (from `autocut-story`, `schema: autocut_delivery_v1`)
+This file is a v2 overview of the pipeline's input and output contracts. It deliberately does not repeat full schemas: the authoritative contract documents live in [`design-v2/`](./design-v2/08-migration-notes.md) and are the single source of truth. Where this overview and the authoritative documents differ, the latter win.
 
-Required fields consumed by `scripts/step1_init.py`:
-- `series.title`: Committed Step 2 series title (used to name `<work_root>/<新标题>-解说-<uid8>/`, `<新标题>-解说.mp4`, and `<新标题>-解说.mlt`).
-- `series.cover_image`: Optional adopted 9:16 cover image (copied into recap delivery dir if present).
-- `outputs[].output_id`: Output ID (`"001"`, `"002"`, ...).
-- `outputs[].video.path`: Rendered story cut MP4 path.
-- `outputs[].files.timeline_map_json`: Dialogue timing map (`total_target_sec`, `cues[].{target_start_sec, target_end_sec, text}`).
+## 1. Artifact Overview
 
-Alternative `--media-dir` input discovers `story_NNN.mp4`; `--batch-work` locates each matching `output_NNN/timeline/timeline_map.json` (also under `main_new`). An arbitrary MP4 filename or a lone MP4 without a matching dialogue map is not a supported direct input. Source and map times are in source seconds.
+The v2 pipeline produces five YAML artifacts plus one delivery pair:
 
-## 2. Task Lock: `autocut_task.json` (`schema: autocut_recap_task_v1`)
+| Artifact | Produced by | Authoritative schema |
+|---|---|---|
+| `materials.yaml` | Step 1 (program) | [02-materials-contract.md](./design-v2/02-materials-contract.md) |
+| `series.yaml` | Step 1, updated by Step 5 | [03-task-and-series-contract.md](./design-v2/03-task-and-series-contract.md) |
+| `task.yaml` | Step 1, updated by the program throughout | [03-task-and-series-contract.md](./design-v2/03-task-and-series-contract.md) |
+| `authoring.yaml` | Step 2 (Agent) | [04-authoring-contract.md](./design-v2/04-authoring-contract.md) |
+| `timeline.yaml` | Step 3 (program, Agent-reviewed) | [05-timeline-contract.md](./design-v2/05-timeline-contract.md) |
+| Delivery | Step 4 (render) + Step 5 (acceptance) | [07-revision-cache-and-finalization.md](./design-v2/07-revision-cache-and-finalization.md) |
 
-Written by `step1_init.py` inside `<work_root>/<新标题>-解说-<uid8>/`:
-```json
-{
-  "schema": "autocut_recap_task_v1",
-  "genre": "short_drama",
-  "title": "红英的卤味摊",
-  "sources": [{"path": "...", "size": 123456, "mtime_ns": 1700000000}],
-  "timeline_maps": {"<video_abs_path>": "<timeline_map_abs_path>"},
-  "target_minutes": 12.0,
-  "tts_speed": 1.13,
-  "voice": "USER_初见玫瑰_参考人声_20261203",
-  "voice_binding": {
-    "provider": "Fun-CosyVoice3",
-    "voice_id": "USER_初见玫瑰_参考人声_20261203",
-    "preset": "short_video_stable",
-    "mode": "zero_shot",
-    "reference_audio": "...",
-    "reference_sha256": "eab49823...",
-    "reference_text": "..."
-  },
-  "ffmpeg": "ffmpeg",
-  "ffprobe": "ffprobe"
-}
-```
-This example is `short_drama`; manju defaults to an advisory 3.0 minutes. `tts_speed` is captured from merged configuration at task creation and, when present, overrides the engine preset speed on synthesis; resumed tasks retain their stored value. The binding's `preset` and `mode` describe the task baseline, while a manju segment's `emotion` selects its local `instruct2` preset. `reference_sha256` validates the reference file, not synthesized quality.
+### `materials.yaml` — material index
 
-## 3. Agent Takeover 1 Outputs
+Key content: `sources` (episodes and upstream story cuts, with `sha256`, duration, audio mode), entity-based `hard_subtitle_regions` (referenced downstream by `region_ref`, never hand-copied at render time), `upstream_mappings` (segmented upstream-to-canonical time mappings with `verification`), `dialogues`, `shots`, `visual_evidence`, and `speech_boundaries` (source-audio coordinates used only for original-audio completeness and safe-boundary candidates, not for splitting narration subtitles). All coordinates are recorded against the actually used input (`used_source_ranges` / `narrated_story_ranges` carry a `canonical_ref` only when a verified mapping exists; unknown mappings are kept unknown, never fabricated). Times are seconds with half-open `[start, end)` ranges.
 
-For `manju`, Step 1 writes `source_dialogue_index.json` from the cached per-source `asr_result.json` files. `agent_brief_clips.json` carries its path and per-source counts/quiet windows instead of repeating all dialogue cues. The Agent reads the index once and authors the story and clip plan without another extraction.
+Full schema and rules: [02-materials-contract.md](./design-v2/02-materials-contract.md).
 
-`safe_quiet_windows` are source-time candidate pauses for selecting cut boundaries and dialogue handoffs, subject to checking the dialogue evidence. They do not constrain the entire clip: a clip may contain protected original dialogue. These windows are evidence and suggestions, not a guarantee of silent audio or a mandatory boundary for every cut.
+### `series.yaml` — series record
 
-With `--genre manju`, `recap_story_plan.json` also requires `hook` and at least four `narrative_beats[]` with unique `id`, `role`, `summary`, and `index_beat_ids[]`. Roles include a hook, a turn, and a payoff or cliffhanger. Required `story_index.json` has `schema: autocut_recap_story_index_v1`, nonempty `characters[].{name,aliases,evidence[]}` and nonempty `beats[].{id,source_id,start,end,summary,kind}`; each evidence span uses a real source and SOURCE timeline seconds. Each scoped source needs a plot beat. The edit gate rejects continuous original excerpts over 18 seconds (including adjacent split clips) and an average clip length over 12 seconds. Around three minutes is advice; narrator coverage is measured, not forced to a percentage.
+Key content: `episodes`, `characters` (with `narration_name` and evidence refs), `main_plot`, `episode_summaries`, and `continuity` — the delivered-state record (`audience_known`, `unresolved_hooks`, `protected_spoilers`, `next_position`, `delivered_tasks`) that Step 5 commits. It separates material facts, the current draft (`draft.task_id` must equal `active_task_id`), and what the audience already knows. `next_position` is set by the Agent from what this episode truly finishes telling, not auto-derived from the last selected shot.
 
-Coverage calculation currently sums raw `tts_meta.json.segments[].audio_duration` and divides by the validated planned timeline duration. It is an internal diagnostic, not an exact measurement of final audible occupancy after tempo changes; no fixed lower or upper percentage is imposed, but actual narration must be nonempty. Retain useful dialogue and assess pacing by story type.
+Full schema and rules: [03-task-and-series-contract.md](./design-v2/03-task-and-series-contract.md).
 
-Before any `clip_plan.json`, author `story_script.json` in story order:
-```json
-{"schema":"autocut_recap_story_script_v1","pov":"第三人称","core_conflict":"真假身份","part_number":1,"units":[
-  {"id":"u1","kind":"narration","narrative_beat_id":"n1","evidence_beat_ids":["b1"],"visual_intent":"先见报告","text":"他以为答案到手，结果才刚开始。","emotion":"calm_explain"},
-  {"id":"u2","kind":"original_dialogue","narrative_beat_id":"n1","evidence_beat_ids":["b1"],"visual_intent":"保留追问","source_id":"S01","start":10,"end":12,"text":"孩子在哪？"}
-]}
-```
-`step_story_voice.py` writes `story_voice_measurement.json` with each narration unit's real `audio_duration`. It uses the same per-text TTS cache as final rendering. A longer story may be divided into separate tasks with distinct `part_number` values; each part needs its own coherent arc.
+### `task.yaml` — task record
 
-- `story_index.json`:
-  ```json
-  {"schema": "autocut_recap_story_index_v1", "characters": [{"name": "主角", "aliases": [], "evidence": [{"source_id": "S01", "start": 10.2, "end": 12.5}]}], "beats": [{"id": "b1", "source_id": "S01", "start": 10.2, "end": 17.2, "summary": "主角发现被隐瞒的线索", "kind": "turn"}]}
-  ```
+Key content: effective `settings` (the single `target_duration_sec` and `duration_tolerance_ratio`), `runtime_snapshot` (verified executables and voice configuration with fingerprints), `rules_snapshot` (a complete copy of `rules.yaml` for this task), `continuity_base` (the baseline this episode's continuity commits against), per-step `stages` state, `revisions` list, `resume` point, and the final `production` / `qc` / `finalization` / `delivery` sections. Statuses follow the v2 state tables (task / stage / revision).
 
-- `recap_story_plan.json`:
-  ```json
-  {"pov": "第三人称客观解说", "hook": "有证据的悬念", "spine": "本片唯一冲突线", "chapters": ["起因", "转折"], "narrative_beats": [{"id": "n1", "role": "hook", "summary": "新故事的开场", "index_beat_ids": ["b1"]}]}
-  ```
-- `visual_audio_board.json`:
-  ```json
-  {"clips": [{"source_id": "S01", "start": 10.2, "end": 17.2, "reason": "先立冲突", "narrative_beat_id": "n1", "character_emotion": "疑惑", "emotion_evidence": "停顿并追问"}], "protected_dialogue": [...]}
-  ```
-- `clip_plan.json`:
-  ```json
-  {
-    "target_duration": 195.0,
-    "clips": [
-      {"source_id": "S01", "start": 10.2, "end": 17.2, "reason": "先立冲突", "narrative_beat_id": "n1"}
-    ],
-    "required_evidence": {
-      "nodes": [
-        {
-          "id": "audio-1-1",
-          "source_id": "S01",
-          "track": "audio",
-          "source": "<source_path>",
-          "start": 12.1,
-          "end": 14.7,
-          "content": "当场拒绝"
-        }
-      ],
-      "before": []
-    }
-  }
-  ```
+Full schema and rules: [03-task-and-series-contract.md](./design-v2/03-task-and-series-contract.md).
 
-## 4. Agent Takeover 2 Output: `narration.json`
+### `authoring.yaml` — authoring structure
 
-For `manju`, `narration.json[]` additionally includes `story_unit_id`, identical text/emotion to its measured story unit, and a window long enough for measured audio. Original-dialogue `required_evidence.nodes[].id` equals its story unit ID and covers the full source line. After the joint arrangement, Step 2 writes `clip_plan_validated.json` using vendored `cut.py --normalize-only`; `preflight_lock.json` binds the story, measurement, narration and shot plan. Step 3 refuses silent changes and renders once. Narration and original-dialogue windows must not overlap. The narrator adds information or a brief grounded tease rather than restating an audible source line.
+Key content: `story_ranges` (one entry per source; a range never spans multiple source files), `units[]` each with a locked narration text, `emotion`, and a `shot_plan` expressed as `slots` (ordered slots compose the unit's visuals; `alternatives` within a slot are either/or; `required: true` slots cannot be dropped by the program), `required_visual_evidence` and `keep_original_audio` referencing material-index evidence IDs. `keep_original_audio.placement` has exactly two legal values: `before_narration` and `after_narration` (no mid-insertion semantics; split the narration into two units instead). `planned_continuity` carries the audience-known additions, resolved hooks, new hooks, and the proposed `next_position`, committed by the program only after final validation.
 
-JSON array of narration segments in **edited timeline seconds**:
-```json
-[
-  {
-    "start": 0.5,
-    "end": 18.8,
-    "narration": "红英刚把卤味摊支起来，前夫一家就找上门要分账……",
-    "overlaps_speech": false,
-    "pause_after_ms": 200
-  }
-]
-```
+Full schema and rules: [04-authoring-contract.md](./design-v2/04-authoring-contract.md).
 
-With `--genre manju`, every segment also has `emotion` (`neutral` or one of `agent_brief_narration.json.local_emotion_presets`), and at least one segment uses an expressive local preset. An expressive segment may occupy at most 18 seconds. `emotion` is metadata, never text inside `narration`.
+### `timeline.yaml` — final production plan
 
-## 5. Final Output: `recap_delivery_manifest.json` (`schema: autocut_recap_delivery_v1`)
+Key content: `inputs` (four fingerprints binding authoring, selected materials, runtime and rules), `output` spec, `video_segments` (source ranges, output ranges, `playback_rate`, `composition.crop_rect_px` in `source_display_pixels`, `hard_subtitle_mask` via `region_ref`, preserved evidence), `narration_segments` (measured WAV paths with `speech_measurement` and derived output speech ranges), `source_audio.windows` (protected original-audio windows with gains and fades outside the protected interval), `bgm`, `subtitles.cues` (the single `final_cues` set consumed by both burn-in and SRT), and a `coverage` block that records the computed result. `timeline.status` is only `draft` or `locked`; rendered/verified/delivered progress lives in `task.yaml`. Preview and formal output share this plan, differing only in resolution and encode quality.
 
-Written by `step3_render.py` into `<delivery_dir>/recap_delivery_manifest.json`:
-- `title`, `task_dir`, `delivery_dir`, `cover_image`; manju also records `part_number` and nonblocking `duration_advice`
-- `voice`: Locked `Fun-CosyVoice3` voice binding (`voice_id`, `preset`, `reference_sha256`)
-- `video`: `{path, sha256, size_bytes, duration_sec, canvas}`
-- `files`: Paths to `task_json`, `clip_plan_validated_json`, `narration_json`, `timeline_json`, `final_qc_json`, `audible_source_evidence_json`, `shotcut_mlt`; manju also records `story_script_json` and `story_voice_measurement_json`
-- Additional paths when present: `narration_wav`, `subtitle_srt`, `subtitle_ass`, optional `editorial_review_json` and `jianying_draft`. For `manju`, `story_index_json` is required. The latter two are opt-in and never required for automatic recap MP4 delivery.
-- `final_qc`: Upstream QC verification summary
-- `audio_mix` describes the actual mix when produced. With all separated stems, manju limits source vocals to protected dialogue and retains the separate source background. If any stem is missing, the entire mixed source track is muted during narration and restored outside it; original background also disappears in those windows. Optional external music is independent. Transitions use a short fade; listen for overlap at handoffs.
+Full schema and rules: [05-timeline-contract.md](./design-v2/05-timeline-contract.md).
+
+### Delivery — MP4 + SRT only
+
+The delivery is exactly a rendered MP4 and a matching SRT (same `final_cues` version/fingerprint), recorded in `task.yaml` under `production` / `delivery` with SHA-256 and actual measured values. There is no editor project export of any kind in v2. Acceptance, idempotent continuity commit and series update are specified in [07-revision-cache-and-finalization.md](./design-v2/07-revision-cache-and-finalization.md).
+
+## 2. Inputs from `autocut-story`
+
+The recap pipeline consumes the story pipeline's delivery:
+
+- `delivery_manifest.json`:
+  - `series.title` — committed story series title, used to name the recap series workspace and outputs.
+  - `outputs[].video.path` — path of each rendered story cut MP4.
+  - `outputs[].files.timeline_map_json` — the per-output dialogue timing map (`timeline_map.json`).
+- Alternative `--media-dir` input: discovers `story_NNN.mp4` files directly; each must pair with its matching `timeline_map.json`. An arbitrary MP4 filename, or a lone MP4 without a matching dialogue map, is not a supported direct input. Source and map times are in source seconds.
+
+### Role of `timeline_map.json` (v2)
+
+In v2, `timeline_map.json` is the data source from which Step 1 generates `upstream_mappings` in `materials.yaml`. Mappings are stored per segment; each segment must not cross a source switch or a speed-change point. Segments without a reliable mapping are recorded with `verification: unknown` and the downstream `canonical_ref` stays `null` — actual-input coordinates are kept and canonical episode times are never fabricated. See [02-materials-contract.md](./design-v2/02-materials-contract.md) and the migration table in [08-migration-notes.md](./design-v2/08-migration-notes.md).
+
+## 3. Original-Audio Protection and Narration Coverage (v2)
+
+- **Placement enum.** `keep_original_audio.placement` accepts only `before_narration` or `after_narration`. Mid-story insertion is achieved by splitting the narration into two units (one consuming the original audio before, one after), never by an `inside`-style placement. See [04-authoring-contract.md §1](./design-v2/04-authoring-contract.md).
+- **Handoff gap and position inequalities.** `handoff_gap` comes from `task.rules_snapshot.arrangement.source_handoff_gap_sec` (default `0.10`s). On the full output timeline:
+  - `before_narration`: `original_end + handoff_gap <= narration_start`
+  - `after_narration`: `narration_end + handoff_gap <= original_start`
+  These and all cross-unit conflicts are checked on the complete timeline, not per-segment in isolation. See [06-formulas-and-validation.md §5](./design-v2/06-formulas-and-validation.md).
+- **Coverage is a hard gate, strictly greater than the threshold.** The threshold (`0.70`) and operator (`gt`) come from `task.rules_snapshot.narration`; exactly `0.70` does not pass. The one and only recompute formula lives in [06-formulas-and-validation.md §1](./design-v2/06-formulas-and-validation.md): Step 5 maps the verified narration WAV's measured speech ranges into output time via the actual trim, placement and playback rate, unions them, and divides by the final MP4's actual duration. No VAD is run on the mixed MP4 audio track; `output_speech_ranges_sec` is a derived, recomputable result, never an Agent-entered acceptance value.
+- **Window exclusivity.** Narration windows and protected original-audio windows are mutually exclusive on the output timeline; original-audio fades sit outside the protected dialogue interval so the guard window is never clipped. The carrying, mixing and validation rules are summarized in [workflow-diagram.md](./workflow-diagram.md) and specified in [06-formulas-and-validation.md](./design-v2/06-formulas-and-validation.md).

@@ -71,6 +71,23 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def safe_relative_path(path: Path, base: Path) -> str:
+    """Reference a file relative to `base` when possible, otherwise keep an absolute path.
+
+    design-v2/03 §3 defines relative bases for each artifact. On Windows, os.path.relpath
+    raises ValueError for paths on different drives (e.g. source E: and workspace F:);
+    such paths must degrade to a resolvable absolute path, never a fabricated relative one.
+    Returned strings always use forward slashes for stable YAML records.
+    """
+    path = Path(path)
+    base = Path(base)
+    try:
+        rel = os.path.relpath(path, base)
+    except ValueError:
+        return str(path.resolve()).replace("\\", "/")
+    return Path(rel).as_posix()
+
+
 def sanitize_title_dirname(title: str, max_len: int = 60) -> str:
     """Convert a Chinese/English drama title into a safe Windows/POSIX directory or file stem."""
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(title or "").strip())
@@ -157,15 +174,62 @@ def resolve_binary(name: str, configured: str = "") -> str:
     return configured or name
 
 
+def _apply_v2_config_aliases(cfg: Dict[str, Any]) -> None:
+    """Surface v2 runtime./voice. keys onto legacy env./recap. keys (dual compatibility)."""
+    env_cfg = cfg.setdefault("env", {})
+    runtime_cfg = cfg.setdefault("runtime", {})
+    voice_cfg = cfg.setdefault("voice", {})
+    recap_v2 = cfg.setdefault("recap", {})
+    if runtime_cfg.get("ffmpeg"):
+        env_cfg["ffmpeg"] = str(runtime_cfg["ffmpeg"])
+    if runtime_cfg.get("ffprobe"):
+        env_cfg["ffprobe"] = str(runtime_cfg["ffprobe"])
+    if runtime_cfg.get("tts_python"):
+        recap_v2["tts_python"] = str(runtime_cfg["tts_python"])
+    if runtime_cfg.get("cosyvoice_root"):
+        recap_v2["cosyvoice_root"] = str(runtime_cfg["cosyvoice_root"])
+    if runtime_cfg.get("controller_python"):
+        recap_v2["controller_python"] = str(runtime_cfg["controller_python"])
+    if runtime_cfg.get("timeouts_sec"):
+        recap_v2["timeouts_sec"] = dict(runtime_cfg["timeouts_sec"])
+    if cfg.get("asr_python"):
+        recap_v2["asr_python"] = str(cfg["asr_python"])
+    if voice_cfg:
+        if voice_cfg.get("id"):
+            recap_v2["default_voice"] = str(voice_cfg["id"])
+        if voice_cfg.get("preset"):
+            recap_v2["default_preset"] = str(voice_cfg["preset"])
+        if voice_cfg.get("mode"):
+            recap_v2["voice_mode"] = str(voice_cfg["mode"])
+        if voice_cfg.get("speed") is not None:
+            recap_v2["tts_speed"] = float(voice_cfg["speed"])
+        if voice_cfg.get("sentence_gap_ms") is not None:
+            recap_v2["tts_sentence_gap_ms"] = int(voice_cfg["sentence_gap_ms"])
+        if voice_cfg.get("seed") is not None:
+            recap_v2["tts_seed"] = int(voice_cfg["seed"])
+        if voice_cfg.get("reference_audio"):
+            recap_v2["voice_reference_audio"] = str(voice_cfg["reference_audio"])
+        if voice_cfg.get("reference_text"):
+            recap_v2["voice_reference_text"] = str(voice_cfg["reference_text"])
+        if voice_cfg.get("reference_sha256"):
+            recap_v2["voice_reference_sha256"] = str(voice_cfg["reference_sha256"])
+
+
 def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
-    """Load default.yaml -> local.yaml -> optional --config -> env overrides."""
+    """Load default.yaml -> local.yaml (v2 aliases) -> optional --config -> resolution."""
     cfg = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8")) or {}
     if LOCAL_CONFIG_PATH.is_file():
         local = yaml.safe_load(LOCAL_CONFIG_PATH.read_text(encoding="utf-8")) or {}
         cfg = _deep_merge(cfg, local)
+    _apply_v2_config_aliases(cfg)
     if config_path:
         custom = yaml.safe_load(Path(config_path).expanduser().read_text(encoding="utf-8")) or {}
-        cfg = _deep_merge(cfg, custom)
+        # Normalize only the explicit override's own v2 keys, then merge. Re-applying all
+        # aliases to the merged cfg would let local.yaml's runtime.ffmpeg clobber an
+        # explicit --config env.ffmpeg override.
+        overrides = copy.deepcopy(custom)
+        _apply_v2_config_aliases(overrides)
+        cfg = _deep_merge(cfg, overrides)
 
     env_cfg = cfg.setdefault("env", {})
     env_cfg["ffmpeg"] = resolve_binary("ffmpeg", str(env_cfg.get("ffmpeg") or "ffmpeg"))
@@ -191,7 +255,7 @@ def query_nvidia_smi(max_memory_mib: int = 6000, max_utilization_pct: int = 95) 
     try:
         out = subprocess.check_output(
             [smi, "--query-gpu=name,memory.used,memory.total,utilization.gpu", "--format=csv,noheader,nounits"],
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=10,
         ).strip()
     except Exception as exc:

@@ -1,7 +1,6 @@
 """Core recap task management, source discovery, triple original-audio guard, and Agent brief builders."""
 from __future__ import annotations
 
-import hashlib
 import math
 import os
 import re
@@ -12,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 from uuid import uuid4
 
+from lib.fp import fingerprint_parts
 from lib.runtime import (
     SCRIPTS_DIR,
     SKILL_ROOT,
@@ -23,18 +23,33 @@ from lib.runtime import (
     require_gpu_ready,
     run_isolated,
     sanitize_title_dirname,
+    sha256,
 )
 from lib.stem_mix import resolve_source_stems
-from lib.voice_catalog import DEFAULT_VOICE_ID, resolve_voice
+from lib.voice_catalog import (
+    DEFAULT_VOICE_ID,
+    NARRATION_MODE,
+    NARRATION_PRESET,
+    NARRATOR_TONE,
+    resolve_voice,
+)
 
 ADAPTER_PATH = SCRIPTS_DIR / "lib" / "stage_adapter.py"
 _FILM_RE = re.compile(r"story_(\d+)\.mp4", re.IGNORECASE)
 
 
-def source_identity(path: Path) -> Dict[str, Any]:
+def source_identity(path: Path, include_sha: bool = False) -> Dict[str, Any]:
+    """Identity of a source file: stat identity plus (optionally) its content sha256.
+
+    sha256 is expensive for large files; it is computed once at task creation and once
+    on recovery (when stat identity changed), then cached in the task record.
+    """
     p = Path(path).resolve()
     st = p.stat()
-    return {"path": str(p), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    identity = {"path": str(p), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    if include_sha:
+        identity["sha256"] = sha256(p)
+    return identity
 
 
 def discover_sources_from_manifest(
@@ -130,6 +145,58 @@ def discover_sources_from_dir(
     }
 
 
+def discover_raw_sources(source: Path, start: Optional[int] = None, end: Optional[int] = None) -> Dict[str, Any]:
+    """Discover originals without inventing an autocut-story manifest or timeline."""
+    source = Path(source).expanduser().resolve()
+    extensions = {'.mp4', '.mov', '.mkv', '.webm'}
+    if source.is_file():
+        if source.suffix.lower() not in extensions:
+            raise ValueError(f"不支持的原片格式：{source.suffix}")
+        if start is not None or end is not None:
+            raise ValueError('单个视频不能指定集数范围')
+        media = [source]
+        title = source.stem
+        base = source.parent
+    elif source.is_dir():
+        candidates = [p.resolve() for p in source.iterdir() if p.is_file() and p.suffix.lower() in extensions]
+        if not candidates:
+            raise ValueError(f'原片目录没有视频：{source}')
+        numbered = {}
+        unnumbered = []
+        for path in candidates:
+            match = re.search(r'(\d+)\s*(?:集|话|期)?\s*$', path.stem)
+            if not match:
+                unnumbered.append(path)
+                continue
+            number = int(match.group(1))
+            if number in numbered:
+                raise ValueError(f'原片集数编号重复：{number}')
+            numbered[number] = path
+        if start is not None or end is not None:
+            if unnumbered or not numbered:
+                raise ValueError('按集数选择时所有候选视频必须有明确编号')
+            first = min(numbered) if start is None else int(start)
+            last = max(numbered) if end is None else int(end)
+            if first < 0 or first > last:
+                raise ValueError('原片集数范围无效')
+            missing = [n for n in range(first, last + 1) if n not in numbered]
+            if missing:
+                raise ValueError(f'原片集数缺少：{missing}')
+            media = [numbered[n] for n in range(first, last + 1)]
+        elif not unnumbered:
+            media = [numbered[n] for n in sorted(numbered)]
+        else:
+            def natural(path):
+                return [(1, int(part)) if part.isdigit() else (0, part.casefold())
+                        for part in re.split(r'(\d+)', path.name)]
+            media = sorted(candidates, key=natural)
+        title, base = source.name, source
+    else:
+        raise FileNotFoundError(f'原片文件或目录不存在：{source}')
+    return {'title': title, 'cover_image': None, 'series_code': '', 'batch_work': str(base),
+            'manifest_path': None, 'media': media, 'timeline_maps': {}, 'source_kind': 'raw'}
+
+
 def make_task_dir(work_root: Path, title: str, fallback_stem: str = "recap") -> Path:
     """Create a new title-aligned recap task directory: <work_root>/<新标题>-解说-<uid8>."""
     safe = sanitize_title_dirname(title) or sanitize_title_dirname(fallback_stem) or "recap"
@@ -147,10 +214,13 @@ def create_task(
     voice: str,
     cfg: Dict[str, Any],
     title_override: str = "",
-    genre: str = "short_drama",
+    genre: str = "manju",
+    source_shas: Optional[Dict[str, str]] = None,
 ) -> Path:
     if genre not in {"short_drama", "manju"}:
         raise ValueError(f"不支持的解说题材：{genre}")
+    # Historical labels are accepted as aliases; new tasks use one story-first workflow.
+    genre = "manju"
     minutes = float(target_minutes)
     if not math.isfinite(minutes) or minutes <= 0:
         raise ValueError("目标时长必须大于 0 分钟")
@@ -163,19 +233,28 @@ def create_task(
     task_dir = make_task_dir(work_root, title, fallback_stem=fallback_stem)
 
     cosy_root = discover_cosyvoice_root(str(cfg["recap"].get("cosyvoice_root") or ""))
-    voice_binding = resolve_voice(voice or cfg["recap"].get("default_voice", DEFAULT_VOICE_ID), cosy_root)
+    expression_preset = str((cfg.get("voice") or {}).get("preset") or NARRATION_PRESET)
+    expression_mode = str((cfg.get("voice") or {}).get("mode") or NARRATION_MODE)
+    voice_binding = resolve_voice(
+        voice or cfg["recap"].get("default_voice", DEFAULT_VOICE_ID), cosy_root,
+        preset=expression_preset, mode=expression_mode,
+    )
 
     task_path = task_dir / "autocut_task.json"
     payload = {
         "schema": "autocut_recap_task_v1",
         "genre": genre,
+        "source_kind": sources_info.get("source_kind", "story"),
         "created_at": now_iso(),
         "title": title or sanitize_title_dirname(fallback_stem) or "短剧解说",
         "series_code": sources_info.get("series_code") or "",
         "manifest_path": sources_info.get("manifest_path"),
         "cover_image": sources_info.get("cover_image"),
         "batch_work": sources_info.get("batch_work") or "",
-        "sources": [source_identity(p) for p in sources_info["media"]],
+        "sources": [
+            {**source_identity(p), "sha256": (source_shas or {}).get(str(Path(p).resolve()))}
+            for p in sources_info["media"]
+        ],
         "timeline_maps": dict(sources_info.get("timeline_maps") or {}),
         "source_stems": dict(sources_info.get("source_stems") or {}),
         "target_minutes": minutes,
@@ -199,9 +278,26 @@ def load_task(task_path: Path) -> Dict[str, Any]:
     data = read_json(path)
     if not data:
         raise FileNotFoundError(f"解说任务文件不存在：{path}")
+    if data.get("genre", "short_drama") in {"short_drama", "manju"}:
+        # Normalize in memory without rewriting an existing task or its artifacts.
+        data["genre"] = "manju"
+    else:
+        raise ValueError(f"不支持的解说题材：{data.get('genre')}")
     for src in data.get("sources") or []:
         p = Path(src["path"])
-        if not p.is_file() or source_identity(p) != src:
+        if not p.is_file():
+            raise ValueError(f"解说素材已变更或缺失：{src['path']}")
+        if src.get("sha256"):
+            # Fast path: stat identity unchanged -> skip the expensive re-hash.
+            ident = source_identity(p)
+            if ident["size"] == src.get("size") and ident["mtime_ns"] == src.get("mtime_ns"):
+                continue
+            # stat changed (restore/copy/mtime touch): verify content identity once.
+            if sha256(p) == src["sha256"]:
+                continue
+            raise ValueError(f"解说素材内容已变更：{src['path']}")
+        ident = source_identity(p)
+        if any(ident.get(key) != src.get(key) for key in ident):
             raise ValueError(f"解说素材已变更或缺失：{src['path']}")
     return data
 
@@ -303,12 +399,29 @@ def calibrate_voice(task_path: Path, cfg: Dict[str, Any]) -> Dict[str, Any]:
     meta_path = sample_dir / "measurement.json"
 
     vb = data.get("voice_binding") or {}
-    text = str((cfg.get("recap") or {}).get("calibration_text") or (
+    recap_cfg = cfg.get("recap") or {}
+    # Legacy tasks were bound to zero_shot/short_video_stable. Calibration and formal
+    # voiceover now share one instruct2 expression; an old record cannot satisfy the new
+    # fingerprint and is therefore remeasured automatically.
+    preset = (vb.get("preset") if vb.get("preset") == NARRATION_PRESET
+              and vb.get("mode") == NARRATION_MODE else NARRATION_PRESET)
+    mode = NARRATION_MODE
+    text = str(recap_cfg.get("calibration_text") or (
         "顾客已经在门口等着了，后厨还有两箱货没有清点。她把今天接下来的订单排了个顺序，转身就去找人核对。"
     ))
-    fingerprint = hashlib.sha256(
-        f"{data.get('voice')}|{vb.get('reference_sha256')}|{vb.get('preset')}|{text}".encode("utf-8")
-    ).hexdigest()[:16]
+    # Fingerprint must cover every TTS parameter that changes the produced audio.
+    fingerprint = fingerprint_parts(
+        data.get("voice"),
+        vb.get("reference_sha256"),
+        vb.get("reference_text"),
+        preset,
+        mode,
+        NARRATOR_TONE,
+        text,
+        recap_cfg.get("tts_speed", data.get("tts_speed")),
+        recap_cfg.get("tts_sentence_gap_ms", data.get("tts_sentence_gap_ms")),
+        recap_cfg.get("tts_seed", data.get("tts_seed")),
+    )
 
     cached = read_json(meta_path)
     if cached and cached.get("fingerprint") == fingerprint and Path(cached.get("wav") or "").is_file():
@@ -322,7 +435,10 @@ def calibrate_voice(task_path: Path, cfg: Dict[str, Any]) -> Dict[str, Any]:
         )
 
     script_path = sample_dir / "narration.json"
-    atomic_write_json(script_path, [{"start": 0, "end": 30, "narration": text, "overlaps_speech": False}])
+    atomic_write_json(script_path, [{
+        "start": 0, "end": 30, "narration": text,
+        "emotion": NARRATION_PRESET, "overlaps_speech": False,
+    }])
     env = task_environment(tpath, data)
     env["PYTHONNOUSERSITE"] = "1"
     run_isolated(
@@ -345,7 +461,7 @@ def calibrate_voice(task_path: Path, cfg: Dict[str, Any]) -> Dict[str, Any]:
     duration = float(
         subprocess.check_output(
             [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(wav)],
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
         ).strip()
     )
     if not math.isfinite(duration) or duration <= 0:
@@ -355,7 +471,8 @@ def calibrate_voice(task_path: Path, cfg: Dict[str, Any]) -> Dict[str, Any]:
         "schema": "autocut_voice_calibration_v1",
         "fingerprint": fingerprint,
         "voice_id": data.get("voice"),
-        "preset": vb.get("preset", "short_video_stable"),
+        "preset": preset,
+        "mode": mode,
         "reference_sha256": vb.get("reference_sha256"),
         "wav": str(wav.resolve()),
         "seconds": round(duration, 4),
@@ -410,45 +527,6 @@ def validate_original_handoffs(
                     f"第 {idx} 段旁白 [{start:.3f}, {end:.3f}] 盖住标记为必保的原声 "
                     f"[{float(span['start']):.3f}, {float(span['end']):.3f}]"
                 )
-
-
-def validate_clip_plan(work_dir: Path) -> Dict[str, Any]:
-    """Enforce clip_plan.json structural contract before upstream cut.py runs."""
-    work = Path(work_dir)
-    manifest = read_json(work / "multi_source_manifest.json")
-    if not manifest:
-        raise FileNotFoundError(f"缺少 multi_source_manifest.json：{work}")
-    valid_source_ids = {item["source_id"] for item in manifest.get("sources") or []}
-
-    clip_plan = read_json(work / "clip_plan.json")
-    if not isinstance(clip_plan, dict):
-        raise ValueError(f"缺少或无效的 clip_plan.json：{work / 'clip_plan.json'}")
-    clips = clip_plan.get("clips")
-    if not isinstance(clips, list) or not clips:
-        raise ValueError("clip_plan.json 必须包含非空的 clips 数组")
-    for idx, clip in enumerate(clips, 1):
-        sid = clip.get("source_id")
-        if sid not in valid_source_ids:
-            raise ValueError(f"第 {idx} 个片段 source_id={sid!r} 不在有效片源集合 {sorted(valid_source_ids)} 中")
-        start, end = float(clip["start"]), float(clip["end"])
-        if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end):
-            raise ValueError(f"第 {idx} 个片段入出点不合法：{clip}")
-
-    req = clip_plan.get("required_evidence") or {}
-    nodes = req.get("nodes")
-    if not isinstance(nodes, list) or not nodes:
-        raise ValueError("clip_plan.json 的 required_evidence.nodes 不能为空，必须标记必保原声对白节点")
-    audio_nodes = [n for n in nodes if n.get("track") == "audio"]
-    if not audio_nodes:
-        raise ValueError("clip_plan.json 的 required_evidence.nodes 至少需要一条 track='audio' 的必保原声节点")
-    for idx, node in enumerate(audio_nodes, 1):
-        sid = node.get("source_id")
-        if sid not in valid_source_ids:
-            raise ValueError(f"第 {idx} 条必保原声节点 source_id={sid!r} 无效")
-        start, end = float(node["start"]), float(node["end"])
-        if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end):
-            raise ValueError(f"第 {idx} 条必保原声节点起止时间无效：{node}")
-    return clip_plan
 
 
 # ---------------------------------------------------------------------------

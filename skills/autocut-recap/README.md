@@ -1,39 +1,41 @@
 # autocut-recap
 
-Standalone short-drama narration recap skill (second skill in the AutoCut pipeline, downstream of `autocut-story`).
+Standalone short-drama narration recap skill (second skill in the AutoCut pipeline, downstream of `autocut-story`). Runs a five-step local pipeline and delivers a burned-subtitle MP4 plus a matching SRT — no editing-project exports.
 
 ## Key Capabilities
 
-- **Zero External LLM API Keys**: Host Agent directly owns the 2 creative pauses (story/clip planning & narration writing).
-- **Bundled Curated High-Quality Voices**: Ships with 5 AutoCut-verified Chinese narration voices (locked default `USER_初见玫瑰_参考人声_20261203`, plus `V027` male and `V047`/`V050`/`V051` female alternatives) on local `Fun-CosyVoice3` CUDA, plus auto-discovery of all 51 standard local voices.
-- **Title-Aligned Directories & Deliverables**: Reads `series.title` from `autocut-story`'s `delivery_manifest.json` and names both task directories (`<新标题>-解说-<uid8>`) and deliverables (`<新标题>-解说.mp4`, `<新标题>-解说.mlt`) after the new title.
-- **Triple Original-Audio Handoff Guard**: Enforces `protected_audio`, FFmpeg `original_gain` gating, and `validate_original_handoffs` (`0.001s` tolerance) so narration never tramples must-keep original dialogue.
-- **8-Track Chinese Shotcut MLT Export**: Exports editable Shotcut projects with 8 named Chinese tracks.
-- **Process & VRAM Isolation**: Every heavy stage runs inside an isolated Win32 Job Object / POSIX process group with immediate VRAM release.
-- **漫剧模式**: `step1_init.py --genre manju` 默认目标 3:15，任务时长限制 3:00–3:30；需要源时间码人物剧情索引、真正压缩的短镜头剪辑、解说创作和本地配音。人工复核记录与剪映草稿可选。见 [manju-mode.md](./references/manju-mode.md)。
+- **Zero External LLM API Keys**: the Host Agent owns the creative phase (story understanding, narration writing, `authoring.yaml` with narrative units, slots/alternatives, must-keep original audio and the continuity plan).
+- **Program-Primary Steps 1/3/4/5**: material analysis, voiceover synthesis with real duration measurement, arrangement solving with preview, formal render and technical acceptance are all deterministic local code; the Agent does one centralized review loop inside Step 3.
+- **Bundled Curated High-Quality Voices**: Ships with 5 AutoCut-verified Chinese narration voices (locked default `USER_初见玫瑰_参考人声_20261203`, plus `V027` male and `V047`/`V050`/`V051` female alternatives) on local `Fun-CosyVoice3` CUDA, plus auto-discovery of all 51 standard local voices. Whole video locks a single `calm_explain` base tone (`instruct2`, speed 1.13).
+- **Hard Coverage & Duration Gates**: measured narration speaking time must be strictly `> 0.70` of the final video (real narration only, no filler); target duration defaults to 180 s with ±10% tolerance, overridable per task.
+- **Title-Aligned Task Directories**: reads `series.title` from `autocut-story`'s `delivery_manifest.json` and names the task directory (`<新标题>-解说-<uid8>`) after the new title; each revision renders into its own `revisions/rNNNN/` directory with the previous valid delivery preserved.
+- **Protected Original-Audio Windows**: must-keep original dialogue is placed only `before_narration` / `after_narration` with handoff fade guards, so narration never tramples protected lines.
+- **Process & VRAM Isolation**: every heavy stage runs inside an isolated Win32 Job Object / POSIX process group with immediate VRAM release.
+- **漫剧模式**: `step1_init.py --genre manju` 默认目标时长 180 秒（±10%，任务可通过 `target_duration_sec` 覆盖）；需要源时间码人物剧情索引、真正压缩的短镜头剪辑、解说创作和本地配音。人工听音复核独立于技术验收。见 [manju-mode.md](./references/manju-mode.md)。
 
 ## Quick Start
 
 ```bash
-# 1. Pre-flight check
+# 0. Environment gate
 python scripts/doctor.py --work-root "F:\WorkBuddyData\autocut\work"
 
-# 2. List curated & local voices
-python scripts/list_voices.py
-
-# 3. Step 1: Init task & calibrate voice (defaults to USER_初见玫瑰_参考人声_20261203)
+# Step 1: series material analysis -> materials.yaml
 python scripts/step1_init.py --manifest "<delivery_manifest.json>" --work-root "<work_root>"
 
-# 4. (Host Agent Takeover 1: write recap_story_plan.json, visual_audio_board.json, clip_plan.json)
+# Step 2: (Host Agent authoring -> authoring.yaml: units, slots/alternatives,
+#         keep_original_audio placement, planned_continuity)
 
-# 5. Step 2: Cut & shot review
-python scripts/step2_cut.py --task "<task_dir>/autocut_task.json"
+# Step 3: voiceover, arrangement solving & preview -> lock timeline.yaml
+python scripts/step2_cut.py --task "<task_dir>/task.yaml"
 
-# 6. (Host Agent Takeover 2: write narration.json)
+# Step 4: formal render -> revisions/rNNNN/delivery (burned-subtitle MP4 + SRT)
+python scripts/step4_render.py --task "<task_dir>/task.yaml"
 
-# 7. Step 3: Voiceover, assemble & 8-track Shotcut MLT
-python scripts/step3_render.py --task "<task_dir>/autocut_task.json"
+# Step 5: technical acceptance & idempotent series continuity commit -> task completed
+python scripts/step5_finalize.py --task "<task_dir>/task.yaml"
 ```
+
+Per-step artifacts and acceptance criteria follow the v2 design in [references/design-v2/](./references/design-v2/00-overview.md).
 
 ## Packaging
 

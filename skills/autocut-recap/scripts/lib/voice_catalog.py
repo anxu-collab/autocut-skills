@@ -10,6 +10,16 @@ from lib.runtime import SKILL_ROOT, VOICES_DIR, sha256
 
 BUNDLED_CATALOG_PATH = VOICES_DIR / "catalog.yaml"
 SAFE_NARRATION_PRESET = "short_video_stable"
+# v2 narration contract: one reference voice, one local instruct2 expression preset.
+# Calibration and formal TTS MUST consume this same triple (reference + preset + mode).
+NARRATION_PRESET = "calm_explain"
+NARRATION_MODE = "instruct2"
+NARRATOR_TONE = (
+    "像机灵的朋友发现剧情里一段离谱反差，忍不住讲给熟人听。"
+    "整体说话偏快，声音明亮灵巧，带一点藏不住的调皮劲儿。"
+    "说到真实反差时轻轻上扬，短促点出吐槽词，随即收住。"
+    "句子连贯，尾字干脆，不叹气、不拖音，也不端着讲解。"
+)
 DEFAULT_VOICE_ID = "USER_初见玫瑰_参考人声_20261203"
 
 
@@ -88,8 +98,16 @@ def merged_voice_catalog(cosyvoice_root: Optional[Path] = None) -> Dict[str, Dic
 def resolve_voice(
     voice_query: str,
     cosyvoice_root: Optional[Path] = None,
+    *,
+    preset: Optional[str] = None,
+    mode: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Resolve a voice by exact ID or unique prefix (e.g. 'V027' -> full V027 ID) and verify reference WAV."""
+    """Resolve a voice by exact ID or unique prefix (e.g. 'V027' -> full V027 ID) and verify reference WAV.
+
+    `preset`/`mode` describe the expression layer bound into the task. Catalog defaults stay
+    zero_shot for callers that do not opt in; the v2 narration pipeline always passes the
+    unified calm_explain/instruct2 values.
+    """
     bundled_default = load_bundled_catalog().get("default_voice_id") or DEFAULT_VOICE_ID
     catalog = merged_voice_catalog(cosyvoice_root)
     query = (voice_query or "").strip() or bundled_default
@@ -122,8 +140,8 @@ def resolve_voice(
         "provider": "Fun-CosyVoice3",
         "voice_id": chosen_id,
         "display_name": entry.get("display_name") or chosen_id,
-        "preset": SAFE_NARRATION_PRESET,
-        "mode": "zero_shot",
+        "preset": str(preset or SAFE_NARRATION_PRESET),
+        "mode": str(mode or "zero_shot"),
         "source": entry.get("source", "bundled_curated"),
         "bundled_curated": bool(entry.get("bundled_curated", False)),
         "reference_audio": str(ref_path.resolve()),

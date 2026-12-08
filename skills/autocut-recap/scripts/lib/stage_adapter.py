@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import json
 import logging
+import math
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -26,19 +29,214 @@ from lib.runtime import (
     read_json,
     sha256,
 )
-from lib.voice_catalog import resolve_voice
+from lib.voice_catalog import (
+    NARRATION_MODE,
+    NARRATION_PRESET,
+    NARRATOR_TONE,
+    SAFE_NARRATION_PRESET,
+    resolve_voice,
+)
 from lib.emotion_bridge import install_local_emotion_bridge
 from lib.manju import emotion_preset_info
 
-# Keep the selected emotion while using the user's approved quick, playful
-# storyteller delivery. Only the local calm_explain instruction changes; timing
-# and emotion labels remain under the authored narration contract.
-CALM_NARRATOR_TONE = (
-    "像机灵的朋友发现剧情里一段离谱反差，忍不住讲给熟人听。"
-    "整体说话偏快，声音明亮灵巧，带一点藏不住的调皮劲儿。"
-    "说到真实反差时轻轻上扬，短促点出吐槽词，随即收住。"
-    "句子连贯，尾字干脆，不叹气、不拖音，也不端着讲解。"
-)
+# Single narrator expression shared by calibration and formal TTS. The canonical
+# value lives in voice_catalog so both paths fingerprint the exact same instruction.
+CALM_NARRATOR_TONE = NARRATOR_TONE
+
+# faster_whisper occasionally emits a final cue a few hundred milliseconds past EOF.
+# A small tail overrun is clamped, not fatal; only larger overruns are rejected.
+RAW_ASR_END_TOLERANCE_SEC = 0.5
+
+
+def normalize_raw_asr_rows(rows, duration: float, tolerance_sec: float = RAW_ASR_END_TOLERANCE_SEC):
+    """Clamp minor tail overruns / drop past-EOF rows; return clean rows plus a QC record.
+
+    `rows` keep their original {start, end, text} contract (end may be clamped).
+    Adjustments are tracked separately in the returned QC dict, written next to
+    asr_result.json as asr_result.qc.json by the caller.
+    """
+    duration = float(duration)
+    tolerance_sec = float(tolerance_sec)
+    if not (math.isfinite(duration) and duration > 0) or not (math.isfinite(tolerance_sec) and tolerance_sec >= 0):
+        raise ValueError(f"无效的原片时长/容差：duration={duration}, tolerance={tolerance_sec}")
+    qc = {
+        "schema": "autocut_recap_raw_asr_timing_qc_v1",
+        "duration_sec": round(duration, 6),
+        "tolerance_sec": tolerance_sec,
+        "input_rows": 0,
+        "kept_rows": 0,
+        "clamped": [],
+        "dropped": [],
+    }
+    clean = []
+    for index, row in enumerate(rows):
+        qc["input_rows"] += 1
+        start, end = float(row["start"]), float(row["end"])
+        if not (math.isfinite(start) and math.isfinite(end)) or start < 0 or end < 0:
+            raise ValueError(f"原片转写时间无效（负时间或非有限值）：第 {index} 行 start={start}, end={end}")
+        if start >= duration:
+            qc["dropped"].append({
+                "index": index, "reason": "start_at_or_after_duration",
+                "start_sec": round(start, 6), "end_sec": round(end, 6),
+                "text": str(row.get("text") or ""),
+            })
+            continue
+        if end <= start:
+            raise ValueError(f"原片转写时间无效（起止倒序）：第 {index} 行 start={start}, end={end}")
+        if end > duration + tolerance_sec:
+            raise ValueError(
+                f"原片转写时间无效（尾句越界超过 {tolerance_sec}s）：第 {index} 行 "
+                f"end={end}, duration={duration}"
+            )
+        kept = dict(row)
+        if end > duration:
+            kept["end"] = duration
+            qc["clamped"].append({
+                "index": index,
+                "original_end_sec": round(end, 6),
+                "end_sec": round(duration, 6),
+                "text": str(row.get("text") or ""),
+            })
+        if float(kept["end"]) <= float(kept["start"]):
+            qc["dropped"].append({
+                "index": index, "reason": "empty_after_clamp",
+                "start_sec": round(float(kept["start"]), 6),
+                "end_sec": round(float(kept["end"]), 6),
+                "text": str(row.get("text") or ""),
+            })
+            continue
+        clean.append(kept)
+    qc["kept_rows"] = len(clean)
+    return clean, qc
+
+
+def _shim_marker(shim_dir: Path, name: str) -> Path:
+    return shim_dir / f".{name}.target.json"
+
+
+def _shim_target_matches(shim_path: Path, marker_path: Path, target: Path) -> bool:
+    """Reuse an existing shim only when it still points at the same executable."""
+    if not shim_path.is_file():
+        return False
+    try:
+        if shim_path.samefile(target):
+            return True
+    except OSError:
+        pass
+    if not marker_path.is_file():
+        return False
+    try:
+        meta = json.loads(marker_path.read_text(encoding="utf-8"))
+        st = target.stat()
+        return (meta.get("path") == str(target)
+                and meta.get("size") == st.st_size
+                and meta.get("mtime_ns") == st.st_mtime_ns)
+    except (OSError, ValueError):
+        return False
+
+
+def _ensure_named_binary_shim(work_root: Path, target: Path, name: str) -> Path:
+    """Expose an oddly-named executable as <work_root>/.recap-bin/<name> (hardlink, then copy)."""
+    shim_dir = Path(work_root) / ".recap-bin"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    shim_path = shim_dir / name
+    marker_path = _shim_marker(shim_dir, name)
+    target = target.resolve()
+    if _shim_target_matches(shim_path, marker_path, target):
+        return shim_path
+    if shim_path.exists():
+        try:
+            shim_path.unlink()
+        except OSError:
+            # File may be held open by a running process; leave PATH untouched for this entry.
+            logging.getLogger("autocut_recap.stage_adapter").warning(
+                "cannot replace busy media shim %s; using original parent directory", shim_path)
+            return target
+    try:
+        os.link(target, shim_path)
+    except OSError:
+        try:
+            shutil.copy2(target, shim_path)
+        except OSError:
+            logging.getLogger("autocut_recap.stage_adapter").warning(
+                "cannot create media shim %s from %s; using original parent directory", shim_path, target)
+            return target
+    try:
+        st = target.stat()
+        atomic_write_json(marker_path, {"path": str(target), "size": st.st_size, "mtime_ns": st.st_mtime_ns})
+    except OSError:
+        pass
+    return shim_path
+
+
+def _shim_work_root(data: dict) -> Path:
+    explicit = str(data.get("work_root") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    task_env = os.environ.get("AUTOCUT_RECAP_TASK", "").strip()
+    if task_env:
+        # <work_root>/<task-name>/autocut_task.json -> <work_root>
+        return Path(task_env).expanduser().resolve().parent.parent
+    if data.get("batch_work"):
+        return Path(str(data["batch_work"])).expanduser().resolve()
+    return Path.cwd()
+
+
+def configure_media_path(data: dict) -> None:
+    """Make task-selected executables visible to vendor commands using bare names.
+
+    Some hosts only ship ffmpeg under a versioned filename (e.g.
+    ffmpeg-win-x86_64-v7.1.exe). Vendored commands call bare `ffmpeg`, so we publish a
+    stable ffmpeg.exe / ffprobe.exe entry once under <work_root>/.recap-bin/ and place
+    that directory first on PATH. Already-correct basenames need no shim.
+    """
+    dirs = []
+    work_root = None
+    for key in ('ffmpeg', 'ffprobe'):
+        value = str(data.get(key) or '')
+        path = Path(value)
+        if not (value and path.is_absolute() and path.is_file()):
+            continue
+        parent = str(path.parent)
+        expected = f"{key}.exe" if os.name == "nt" else key
+        if path.name.lower() == expected.lower():
+            chosen_parent = parent
+        else:
+            if work_root is None:
+                work_root = _shim_work_root(data)
+            shim = _ensure_named_binary_shim(work_root, path, expected)
+            chosen_parent = str(Path(shim).parent) if Path(shim).is_file() else parent
+        if chosen_parent not in dirs:
+            dirs.append(chosen_parent)
+    if dirs:
+        os.environ['PATH'] = os.pathsep.join(dirs + [os.environ.get('PATH', '')])
+
+
+def read_raw_asr(video, task_dir: Path, data: dict) -> list:
+    """Load locally transcribed original-video cues only when source and SRT match."""
+    video = Path(video).resolve()
+    source = next(((i, row) for i, row in enumerate(data.get('sources') or [], 1)
+                   if Path(row['path']).resolve() == video), None)
+    if source is None:
+        raise ValueError(f'原片不在任务中：{video}')
+    idx, identity = source
+    folder = Path(task_dir) / 'raw_asr' / f'{idx:04d}'
+    srt, manifest_path, transcript_path = (folder / n for n in ('source.srt', 'asr_manifest.json', 'transcript.json'))
+    if not all(p.is_file() for p in (srt, manifest_path, transcript_path)):
+        raise FileNotFoundError(f'原片缺少批量本地 ASR 结果：{video}')
+    stat = video.stat()
+    manifest = read_json(manifest_path) or {}
+    if (stat.st_size != identity.get('size') or stat.st_mtime_ns != identity.get('mtime_ns')
+            or manifest.get('input_sha256') != sha256(video)
+            or manifest.get('srt_sha256') != sha256(srt)):
+        raise ValueError(f'原片或转写缓存已变更：{video}')
+    transcript = read_json(transcript_path) or {}
+    if not isinstance(transcript, dict) or transcript.get('srt_sha256') != sha256(srt):
+        raise ValueError(f'原片转写缓存已变更：{video}')
+    rows = transcript.get('rows')
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(f'原片转写为空或无效：{video}')
+    return rows
 
 
 def understanding(data: dict) -> None:
@@ -49,6 +247,20 @@ def understanding(data: dict) -> None:
         return
 
     def transcribe(video, work_dir):
+        if data.get('source_kind') == 'raw':
+            task_dir = Path(os.environ['AUTOCUT_RECAP_TASK']).resolve().parent
+            rows = read_raw_asr(video, task_dir, data)
+            duration = stage.get_video_duration(video)
+            rows, timing_qc = normalize_raw_asr_rows(rows, duration)
+            atomic_write_json(Path(work_dir) / 'asr_result.json', rows)
+            # Timing fixes are tracked out-of-band; rows keep the {start,end,text} contract.
+            atomic_write_json(Path(work_dir) / 'asr_result.qc.json', timing_qc)
+            if timing_qc['clamped'] or timing_qc['dropped']:
+                logging.getLogger('autocut_recap.stage_adapter').info(
+                    'raw ASR timing QC for %s: clamped=%d dropped=%d',
+                    video, len(timing_qc['clamped']), len(timing_qc['dropped']))
+            stage.write_asr_timing_evidence(work_dir, video, 'AVAILABLE_COARSE', final_segments=rows)
+            return rows
         vresolved = str(Path(video).resolve())
         mapping = None
         tmaps = data.get("timeline_maps") or {}
@@ -106,6 +318,25 @@ def understanding(data: dict) -> None:
     stage.main()
 
 
+def narrator_cache_sha256(
+    *,
+    voice_id: str,
+    reference_sha256: str,
+    reference_text: str,
+    preset_sha256: str,
+    speed: Any,
+    sentence_gap_ms: Any,
+    seed: Any,
+) -> str:
+    """Digest embedded in the TTS provider request; every generator input is bound."""
+    return hashlib.sha256("|".join(str(part) for part in (
+        "v2-narrator", voice_id, reference_sha256, reference_text,
+        NARRATION_PRESET, NARRATION_MODE, preset_sha256,
+        hashlib.sha256(CALM_NARRATOR_TONE.encode("utf-8")).hexdigest(),
+        speed, sentence_gap_ms, seed,
+    )).encode("utf-8")).hexdigest()
+
+
 def voiceover(data: dict, task_dir: Path) -> None:
     import voiceover as stage
 
@@ -119,45 +350,61 @@ def voiceover(data: dict, task_dir: Path) -> None:
             "请设置 AUTOCUT_COSYVOICE_ROOT 或运行 scripts/doctor.py --cosyvoice-root <DIR> --save-local。"
         )
 
-    resolved = resolve_voice(data["voice"], cosy_root)
+    # v2: calibration and formal voiceover share the same reference voice + calm_explain
+    # instruct2 expression. Legacy zero_shot task snapshots are migrated here; the changed
+    # binding/embedding invalidates old calibration and TTS cache entries by fingerprint.
+    resolved = resolve_voice(
+        data["voice"], cosy_root, preset=NARRATION_PRESET, mode=NARRATION_MODE
+    )
     voice_id = resolved["voice_id"]
     binding = {
         "provider": "Fun-CosyVoice3",
         "voice_id": voice_id,
-        "preset": resolved["preset"],
+        "preset": NARRATION_PRESET,
+        "mode": NARRATION_MODE,
         "reference_sha256": resolved["reference_sha256"],
         "reference_text": resolved["reference_text"],
     }
     binding_path = task_dir / "autocut_voice.json"
-    if binding_path.is_file() and read_json(binding_path) != binding:
-        raise ValueError("音色登记已变更，请用新解说任务确认音色")
+    prior_binding = read_json(binding_path)
+    if prior_binding is not None and prior_binding != binding:
+        identity_keys = ("voice_id", "reference_sha256", "reference_text")
+        if any(prior_binding.get(k) != binding[k] for k in identity_keys):
+            raise ValueError("音色登记已变更，请用新解说任务确认音色")
     atomic_write_json(binding_path, binding)
     fingerprint = hashlib.sha256(binding_path.read_bytes()).hexdigest()[:16]
     key = f"{voice_id}:{fingerprint}"
-    active_emotion = lambda: None
-    if data.get("genre") == "manju":
-        _, preset_sha = emotion_preset_info(cosy_root)
-        tone_sha = hashlib.sha256(CALM_NARRATOR_TONE.encode("utf-8")).hexdigest()
-        speed_key = data.get("tts_speed")
-        gap_key = data.get("tts_sentence_gap_ms")
-        cache_sha = hashlib.sha256(
-            f"{preset_sha}:{tone_sha}:{speed_key}:{gap_key}".encode("utf-8")
-        ).hexdigest()
-        active_emotion = install_local_emotion_bridge(stage, emotion_config_sha256=cache_sha)
-        original_meta = stage._build_tts_meta
+    available_presets, preset_sha = emotion_preset_info(cosy_root)
+    if NARRATION_PRESET not in available_presets:
+        raise RuntimeError(f"本地情绪模板缺少 {NARRATION_PRESET}：{sorted(available_presets)}")
+    tone_sha = hashlib.sha256(CALM_NARRATOR_TONE.encode("utf-8")).hexdigest()
+    # Every generator-affecting input is embedded in the emotion bridge's cache digest:
+    # expression preset/mode, reference identity, presets file, narrator tone, speed,
+    # sentence gap and seed. Changing any one misses the TTS cache for all segments.
+    cache_sha = narrator_cache_sha256(
+        voice_id=voice_id, reference_sha256=resolved["reference_sha256"],
+        reference_text=resolved["reference_text"], preset_sha256=preset_sha,
+        speed=data.get("tts_speed"), sentence_gap_ms=data.get("tts_sentence_gap_ms"),
+        seed=data.get("tts_seed"),
+    )
+    install_local_emotion_bridge(stage, emotion_config_sha256=cache_sha)
+    original_meta = stage._build_tts_meta
 
-        def build_meta(segments, engine, narration_name, failures):
-            meta = original_meta(segments, engine, narration_name, failures)
-            if "--narration" in sys.argv:
-                authored_path = Path(sys.argv[sys.argv.index("--narration") + 1])
-            else:
-                authored_path = Path(sys.argv[sys.argv.index("--work-dir") + 1]) / narration_name
-            meta["autocut_narration_sha256"] = sha256(authored_path)
-            meta["autocut_emotion_presets_sha256"] = preset_sha
-            meta["autocut_narrator_tone_sha256"] = tone_sha
-            return meta
+    def build_meta(segments, engine, narration_name, failures):
+        meta = original_meta(segments, engine, narration_name, failures)
+        if "--narration" in sys.argv:
+            authored_path = Path(sys.argv[sys.argv.index("--narration") + 1])
+        else:
+            authored_path = Path(sys.argv[sys.argv.index("--work-dir") + 1]) / narration_name
+        meta["autocut_narration_sha256"] = sha256(authored_path)
+        meta["autocut_emotion_presets_sha256"] = preset_sha
+        meta["autocut_narrator_tone_sha256"] = tone_sha
+        meta["autocut_voice_config_sha256"] = cache_sha
+        meta["autocut_voice_preset"] = NARRATION_PRESET
+        meta["autocut_voice_mode"] = NARRATION_MODE
+        return meta
 
-        stage._build_tts_meta = build_meta
+    stage._build_tts_meta = build_meta
 
     def configure(config, _environ):
         config["index_tts_voice"] = key
@@ -190,18 +437,21 @@ def voiceover(data: dict, task_dir: Path) -> None:
                 "reference_audio": resolved["reference_audio"],
                 "reference_text": resolved["reference_text"],
                 "language": "zh",
-                "default_preset": binding["preset"],
+                "default_preset": SAFE_NARRATION_PRESET,
             }
-        eng_kwargs = {"output_path": str(output), "emotion": active_emotion()}
-        if eng_kwargs["emotion"] == "calm_explain":
-            eng_kwargs["instruction"] = CALM_NARRATOR_TONE
+        # All narration segments use the same local instruct2 expression, independent of
+        # the authored emotion label (which stays metadata for the timeline).
+        emotion = NARRATION_PRESET
+        eng_kwargs = {"output_path": str(output), "emotion": emotion}
+        eng_kwargs["instruction"] = CALM_NARRATOR_TONE
         if data.get("tts_seed") is not None:
             eng_kwargs["seed"] = int(data["tts_seed"])
         if data.get("tts_speed") is not None:
             eng_kwargs["speed"] = float(data["tts_speed"])
         if data.get("tts_sentence_gap_ms") is not None:
             eng_kwargs["sentence_gap_ms"] = int(data["tts_sentence_gap_ms"])
-        result = eng.generate(text, voice_id, binding["preset"], **eng_kwargs)
+        # Functional preset only supplies workflow fields; emotion supplies instruct2 mode.
+        result = eng.generate(text, voice_id, SAFE_NARRATION_PRESET, **eng_kwargs)
         if not result.get("success") or not Path(output).is_file():
             raise RuntimeError(f"本机配音失败：{result.get('error', '没有音频')}")
         return {"provider": "index-tts", "requested_voice": key}
@@ -292,6 +542,7 @@ def bind_audible_source_evidence(audio_mix, task_dir: Path) -> None:
 def main() -> None:
     task = Path(os.environ["AUTOCUT_RECAP_TASK"])
     data = load_task(task)
+    configure_media_path(data)
     # Upstream video-recap also has a top-level `lib` package under vendor/video-recap/scripts/lib.
     # All autocut-recap helpers are already bound in module globals, so clear our `lib` entry
     # before putting upstream scripts first on sys.path.

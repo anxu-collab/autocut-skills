@@ -85,40 +85,10 @@ def test_title_aligned_recap_task_dir_and_source_lock(tmp_path):
         load_task(task_path)
 
 
-def test_clip_plan_and_triple_original_audio_handoff_guard(tmp_path):
-    from lib.recap_core import (
-        original_gain,
-        protected_audio,
-        validate_clip_plan,
-        validate_original_handoffs,
-    )
+def test_original_audio_handoff_guard(tmp_path):
+    from lib.recap_core import original_gain, protected_audio, validate_original_handoffs
     from lib.runtime import atomic_write_json
 
-    atomic_write_json(tmp_path / "multi_source_manifest.json", {
-        "sources": [{"source_id": "S01", "source_path": "story_001.mp4", "source_work_dir": "s01"}],
-    })
-
-    # Missing required_evidence.nodes must fail
-    atomic_write_json(tmp_path / "clip_plan.json", {
-        "target_duration": 60,
-        "clips": [{"source_id": "S01", "start": 0.0, "end": 30.0, "reason": "hook"}],
-        "required_evidence": {"nodes": [], "before": []},
-    })
-    with pytest.raises(ValueError, match="required_evidence.nodes"):
-        validate_clip_plan(tmp_path)
-
-    # Valid clip_plan passes
-    atomic_write_json(tmp_path / "clip_plan.json", {
-        "target_duration": 60,
-        "clips": [{"source_id": "S01", "start": 0.0, "end": 30.0, "reason": "hook"}],
-        "required_evidence": {
-            "nodes": [{"id": "audio-1-1", "source_id": "S01", "track": "audio", "start": 5.0, "end": 9.0, "content": "反转"}],
-            "before": [],
-        },
-    })
-    assert validate_clip_plan(tmp_path)["clips"][0]["source_id"] == "S01"
-
-    # Triple original-audio handoff guard
     validated = {
         "qc": {
             "required_evidence": {

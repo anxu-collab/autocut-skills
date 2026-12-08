@@ -1,94 +1,116 @@
 ---
 name: autocut-recap
 description: >-
-  Use when turning autocut-story delivery_manifest.json or story_NNN.mp4 plus timeline_map.json into a Chinese
-  narrated short-drama or animated-drama (漫剧) recap, including local voiceover and an editable project.
+  Use when turning raw episode videos, a video directory, or autocut-story outputs into a Chinese narrated short-drama or animated-drama recap through a five-step local pipeline (material analysis, Agent authoring, voiceover & timeline arrangement, formal render, technical acceptance), delivering a burned-subtitle MP4 plus a matching SRT with no external LLM API key and no editing-project exports.
 ---
 
 # AutoCut Recap Standalone Skill
 
 This is the **second independent skill** in the AutoCut short-drama pipeline (sibling to `autocut-story`).
-It takes rendered story cuts (`delivery_manifest.json` from `autocut-story`, or `story_NNN.mp4` + `timeline_map.json`) and produces a complete narrated recap video + 8-track Chinese Shotcut `.mlt` project with **zero external LLM API keys** and **out-of-the-box high-quality Chinese human voices**.
+It accepts raw source files or a directory, and autocut-story outputs; it runs a five-step local pipeline (series material analysis → Agent authoring → voiceover & mixdown arrangement → formal render → technical acceptance) and delivers **a burned-subtitle MP4 plus a matching SRT**. Delivery contains no editing-project export of any kind. The Agent's creative phase runs without an external LLM API key.
 
 ## Responsibility Split
 
-- **Host Agent owns (2 creative takeovers — zero external LLM API keys)**:
-  1. **Story first**: Read the locally extracted `source_dialogue_index.json` once, inspect relevant footage, build `story_index.json` and `recap_story_plan.json`, then write the complete **untimed** `story_script.json` in narrative order. Each unit is narrator text or a chosen original line, with evidence and visual intent. Choose a point of view and conflict before deciding shot lengths.
-  2. **Joint arrangement after measured voice**: Run `step_story_voice.py` to measure real TTS durations without cutting video. Then arrange narration, original dialogue and shots together in `narration.json`, `clip_plan.json` and `visual_audio_board.json`. Adjust only the relevant story units if timing needs work, remeasure changed text, and lock the timeline with Step 2's render-free check.
-- **漫剧模式 (`--genre manju`)**: Around **3 minutes** is the preferred pacing, not a hard duration limit. A longer conflict may become separate, individually coherent recap parts (`story_script.json.part_number`). The story and measured voice lead the shot plan; no forced 60% narrator quota or filler. Step 2 checks source evidence, line order, actual voice fit and dialogue handoffs before the single planned cut. Human editorial review and 剪映 export remain opt-in.
-- **Multi-episode ending**: Default to a source-grounded unresolved conflict, a timecoded teaser when next-episode footage exists, and one short spoken follow invitation. If no next-episode evidence exists, frame the uncertainty as a question instead of inventing a preview. Follow the ending rules in [manju-mode.md](./references/manju-mode.md); do not add a fixed corner label.
-- **Local Scripts own (deterministic media, voiceover, stem-aware mixing & 8-track export)**:
-  - Title-aligned task directory creation (`<work_root>/<新标题>-解说-<uid8>/`), source SHA/stat locking, automatic `shotcut_vocals.wav` / `shotcut_background.wav` stem discovery, local `timeline_map.json` understanding, and voice speech-rate calibration (`scripts/step1_init.py`).
-  - Local TTS measures `story_script.json` before any shot is locked, using a cache keyed by text and voice rather than timeline position. `scripts/step2_cut.py` then uses vendored `cut.py --normalize-only` to validate and snap the jointly authored plan **without rendering video**. Step 3 performs the single planned cut, portrait framing, cached TTS placement and final render. `shot_review.py` guards flash slivers; any exceptional recut needs a concrete QC finding.
-  - Audible-source handoff guard (`0.001s` tolerance), local `Fun-CosyVoice3` CUDA synthesis and stem-aware remix. In **manju**, original vocal stems are admitted only in the explicitly protected original-dialogue windows; narrator and source speech cannot compete. Original BGM remains underneath when separate stems exist. Ordinary `short_drama` retains its existing soft-duck mix. Step 3 exports the MP4 and optional Shotcut project; Jianying remains opt-in.
+- **Step 2 — Host Agent owns creation (zero external LLM API keys)**:
+  Read the material index and series continuity, inspect important or doubtful footage on demand, decide this episode's story range and causal chain, and write a complete, coherent, entertaining narration script. Split it into natural narrative units and save `authoring.yaml`:
+  - `units[]`: narration text, emotion and narrative goal per unit;
+  - `shot_plan.slots[]`: ordered slot positions per unit, each with ordered `alternatives` (one is chosen by the program); `required: true` slots cannot be dropped by the program;
+  - `keep_original_audio[]`: must-keep original lines with exact evidence IDs and `placement` limited to the enum `before_narration` / `after_narration` (to insert audio mid-speech, split the narration into two units; no `inside` semantics);
+  - `planned_continuity`: audience-known additions, resolved hooks, new hooks and the next-position plan for this episode.
+  Step 2 also does a rough speech-rate estimate as a creative hint only — no hard character gates, no shot-length locking before formal measurement.
+- **Step 3 — Program-primary, one Agent review loop**: the program validates the authoring structure and material references, synthesizes (or reuses cached) formal voiceover, measures real WAV durations, valid speaking intervals and actual speech rate, solves the arrangement (protecting original audio and key visuals first, choosing alternatives per slot, safe trim/extend and bounded speed changes), runs the duration / coverage / protection-window checks, and renders a low-resolution full preview with real composition, real audio and final subtitle layout. The Agent then does **one centralized content review** of story and audio-visual semantics, requests targeted repairs per unit if needed (never a full rewrite), and the program locks the complete `timeline.yaml`.
+- **Step 4 & Step 5 — Program only**: Step 4 renders the locked timeline to the current revision directory (same plan, only resolution and encoding change). Step 5 performs technical acceptance of the final MP4 and SRT and commits series continuity idempotently.
+- **Human listening stays separate**: automated checks are technical; final audio review by the user remains necessary and is never equated with a passing check.
+- **Continuous execution**: carry authorized work through rendering, checks and targeted repairs without routine confirmation stops; respect explicit user review checkpoints and existing authorization.
+
+## Hard Numbers and Locked Choices
+
+| Item | Rule |
+|---|---|
+| Narration coverage | Union of measured valid speaking intervals of the formal narration WAVs ÷ final video duration, **strictly `> 0.70`** (0.70 exactly fails). Hard acceptance gate — and the only way to pass is real narration: never insert filler to reach the ratio; failure is recorded, not papered over. |
+| Target duration | Default **180 s**, written as the initial value of `task.settings.target_duration_sec` at task creation; tolerance ±10%; the task can explicitly override it. No rules-level default duration field exists. |
+| Narrator tone | Whole video locked to a single `calm_explain` base tone (`instruct2` mode, speed **1.13**), matching the user-approved bright, brisk storytelling delivery. A uniform tone always satisfies validation; at most 1–2 light switches are allowed at rare, irreplaceable plot turns. |
+| Agent repairs | At most **2 semantic revisions per narrative unit**, accumulated at task level (new revision directories do not reset the counter). Unchanged audio is reused; affected timeline, subtitles and checks are recomputed. |
+| Revisions | Each revision writes to its own directory `revisions/rNNNN`; the previous valid delivery is preserved until the new one passes acceptance. |
+| Series continuity | Idempotent commit keyed by `commit_key` (`<task_id>:rNNNN`): retrying the same key never duplicates records or bumps `continuity.version`; only new valid commits increment the version. |
+| Subtitles | Narration plus kept original dialogue; the burned-in subtitles and the exported SRT share the same cue timeline version. |
+| Content boundaries | Do not change plot facts; do not add filler; do not add a fixed corner label. |
+
+When target duration and coverage cannot both be met, adjust shots or copy within authorized scope; if that fails, record the failure — never silently change the target duration, the coverage gate, the voice or the content scope.
 
 ## Bundled Curated High-Quality Voices
 
 `autocut-recap` bundles **5 curated narration references** under `voices/` with SHA-256 integrity checks, and automatically merges additional voices from local `Fun-CosyVoice3/app/voices.yaml` (e.g. `V001`–`V051`). Actual synthesized voice quality requires listening:
 
-| Voice ID (prefix accepted) | Role | Preset (locked) | Notes |
+| Voice ID (prefix accepted) | Role | Tone (locked) | Notes |
 |---|---|---|---|
-| `USER_初见玫瑰_参考人声_20261203` (`USER_初见玫瑰`) | **Default Female Narration** | `short_video_stable` (`zero_shot`) | Locked default reference voice (isolated via `vocal_remover`, SHA-256 verified) |
-| `V027_男32_阴柔男配高闷快_配角_中性` (`V027`) | Alternative Male Narration | `short_video_stable` (`zero_shot`) | Verified in AutoCut v6 production; crisp, stable, zero instruction leakage |
-| `V047_女32_低沉旁白低亮慢_辅助_中性` (`V047`) | Deep Female Narration | `short_video_stable` (`zero_shot`) | Ideal for suspense / emotional / twist dramas |
-| `V050_女32_少女旁白高中慢_辅助_中性` (`V050`) | Youthful Female Narration | `short_video_stable` (`zero_shot`) | Ideal for light / urban / romance dramas |
-| `V051_女32_知性旁白中闷中_辅助_中性` (`V051`) | Intellectual Female Narration | `short_video_stable` (`zero_shot`) | Ideal for family / workplace / growth dramas |
+| `USER_初见玫瑰_参考人声_20261203` (`USER_初见玫瑰`) | **Default Female Narration** | `calm_explain` (`instruct2`, speed 1.13) | Locked default reference voice (isolated via `vocal_remover`, SHA-256 verified) |
+| `V027_男32_阴柔男配高闷快_配角_中性` (`V027`) | Alternative Male Narration | `calm_explain` (`instruct2`, speed 1.13) | Verified in AutoCut v6 production; crisp, stable |
+| `V047_女32_低沉旁白低亮慢_辅助_中性` (`V047`) | Deep Female Narration | `calm_explain` (`instruct2`, speed 1.13) | Suited to suspense / emotional / twist dramas |
+| `V050_女32_少女旁白高中慢_辅助_中性` (`V050`) | Youthful Female Narration | `calm_explain` (`instruct2`, speed 1.13) | Suited to light / urban / romance dramas |
+| `V051_女32_知性旁白中闷中_辅助_中性` (`V051`) | Intellectual Female Narration | `calm_explain` (`instruct2`, speed 1.13) | Suited to family / workplace / growth dramas |
 
 List all bundled + local voices at any time:
 ```bash
 python scripts/list_voices.py
 ```
 
-- **Preset Safety Policy**: Task-level `voice.preset` records `short_video_stable` (`zero_shot`) as the baseline, not the actual preset of every segment. In `manju`, a non-neutral local `emotion` uses the corresponding `instruct2` preset with the same voice reference; `neutral` uses the baseline. The wrapper rejects emotion segments over 18s. Listen for instruction leakage or changed timbre before accepting an emotional take; never use `product_explain` on long narration.
-  The current `calm_explain` narrator tone is the user-reviewed quick, bright, mischievous delivery: lift briefly on a source-grounded contrast, pop a short teasing word, then end cleanly without a sigh or drawn-out tail. New tasks take `tts_speed` from the merged config (currently 1.13) and persist it in `autocut_task.json`; the stored task value is passed to the engine on resume. If absent, the engine preset default applies. The preset's nominal 1.0 is overridden by an explicit task speed. The bundled default reference WAV is `voices/USER_chujian_reference.wav`; its SHA-256 checks reference file identity and integrity, not generated voice quality. Listen to the actual output.
-- **Portability Guarantee**: Even if a target machine's `Fun-CosyVoice3` installation does not have `V027`/`V047`/`V050`/`V051` in its `app/voices.yaml`, `stage_adapter.py` automatically registers the bundled reference WAV + `reference_text` in-memory for the short-lived TTS subprocess.
+- **Preset Policy**: the whole video locks a single `calm_explain` base tone in `instruct2` mode at speed 1.13; legacy preset-baseline framings are retired — the locked tone below is the only narrator tone. Emotion tags must map to validated local presets; unknown labels are reported before synthesis, never silently swapped to another voice or an external service.
+- The reference WAV SHA-256 verifies identity, not generated voice quality; final audio remains subject to human listening.
+- **Portability Guarantee**: Even if a target machine's `Fun-CosyVoice3` installation does not have `V027`/`V047`/`V050`/`V051` in its `app/voices.yaml`, the bundled reference WAV + `reference_text` are registered in-memory for the short-lived TTS subprocess.
 
 ## GPU Resource Policy (On-Demand & Immediate Release)
 
-- Every heavy stage (`calibrate_voice`, `voiceover.py`, `assemble.py`) runs inside `lib/runtime.py::run_isolated` (Windows `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` / POSIX `start_new_session` + `killpg`).
+- Every heavy stage (analysis, TTS, rendering) runs inside `lib/runtime.py::run_isolated` (Windows `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` / POSIX `start_new_session` + `killpg`).
 - No resident TTS GPU daemon; `Fun-CosyVoice3` loads in the TTS subprocess (`tts_workers=1`), which exits after inference. The OS and driver reclaim its resources; exact reported free VRAM depends on the environment and other processes.
 - `require_gpu_ready()` checks `nvidia-smi` thresholds (`gpu.max_memory_mib: 6000`, `gpu.max_utilization_pct: 95`) before starting TTS.
 
-## Low-Quota Execution for Manju
+## Low-Quota Execution
 
-- Treat local ASR, cut normalization, FFmpeg and TTS as batch code. Read the cached `source_dialogue_index.json` once; do creative story selection and narration in the two Agent takeovers. Never run a new Agent turn for routine progress polling or paste full stage logs into context.
-- Default sequence: Step 1 cached source analysis → Agent writes untimed story and chosen original lines → `step_story_voice.py` measures local TTS → Agent jointly arranges text/dialogue/visuals → Step 2 plan-only QC → Step 3 single cut/assembly → compact QC report. Step 2 must not encode a throwaway rough cut.
-- Measure narrator coverage as an internal diagnostic, but never insert filler to reach a fixed percentage. Keep original dialogue when it carries the moment better than narration.
-- If QC finds a concrete defect, identify its exact source/time window first. For audio gain/music changes use `--remix-only`; for a narration edit reuse per-segment TTS cache; recut only when the source in/out point itself is wrong. Do not rerun all episodes, TTS segments or stages to monitor status.
-- Original dialogue and narrator are complementary tracks. Reserve complete original lines in `required_evidence.nodes`, keep narrator windows outside them, and do not restate audible lines. In manju with stems, only protected source dialogue reaches the final mix.
-
-Detailed rules and schemas:
-- Complete orchestration & audio-handoff diagram: [workflow-diagram.md](./references/workflow-diagram.md)
-- Agent creative rules for Takeovers 1 & 2: [prompts-and-rules.md](./references/prompts-and-rules.md)
-- Animated-drama writing, character emotion, and local TTS labels: [manju-mode.md](./references/manju-mode.md)
-- Input/output JSON contracts: [json-contracts.md](./references/json-contracts.md)
+- Treat local ASR, cut normalization, FFmpeg and TTS as batch code. Read the cached material index once; do creative work in the Step 2 Agent phase. Never run a new Agent turn for routine progress polling or paste full stage logs into context.
+- Default sequence: Step 1 cached material analysis → Step 2 Agent authoring → Step 3 voiceover → measurement → arrangement solving → preview → centralized Agent review → targeted repairs → lock the timeline → Step 4 formal render → Step 5 acceptance. Do not encode throwaway rough cuts.
+- Coverage is measured as a hard gate, but only real narration passes it; never insert filler to reach the ratio. Keep original dialogue when it carries the moment better than narration.
+- If acceptance finds a concrete defect, identify its exact source/time window first; re-synthesize only the changed units (TTS cache keyed by real text, voice and parameters), and recompute only the affected timeline, subtitles and checks.
 
 ---
 
-## Complete 3-Step Orchestration Flowchart
+## Complete 5-Step Orchestration Flowchart
 
 ```mermaid
 flowchart TD
-    START(["Input: delivery_manifest.json from autocut-story"]) --> DOC["Pre-flight Gate: scripts/doctor.py --work-root WORK_ROOT"]
+    START(["Input: raw episode MP4s / directory, or autocut-story outputs"]) --> DOC["Environment Gate: scripts/doctor.py --work-root WORK_ROOT"]
     DOC -->|"ready = false (exit 1)"| FIX[["AGENT SETUP: Locate ffmpeg/ffprobe & Fun-CosyVoice3, Persist via --save-local"]]
     FIX --> DOC
-    DOC -->|"ready = true (exit 0)"| S1["Step 1: scripts/step1_init.py (Create Title-Aligned Dir, Local Understand, Calibrate Voice)"]
-    S1 --> B1[("agent_brief_clips.json + voice_sample/measurement.json")]
-
-    B1 --> A1[["AGENT: story_index + full untimed story_script with chosen original lines"]]
-    A1 --> V["step_story_voice.py: synthesize and measure narrator segments"]
-    V --> A2[["AGENT: jointly arrange narration, dialogue and shots"]]
-    A2 --> S2["Step 2 manju: normalize/QC timing only; no video render"]
-    S2 --> B2[("locked planned timeline + original-audio windows")]
-    B2 --> S3["Step 3: one cut + portrait crop + cached TTS + assemble + QC"]
-    S3 --> OUT[("DELIVERY: <新标题>-解说/<新标题>-解说.mp4 + <新标题>-解说.mlt + recap_delivery_manifest.json")]
+    DOC -->|"ready = true (exit 0)"| S1["Step 1: Series Material Analysis (program) → materials.yaml"]
+    S1 --> S2[["Step 2: AGENT AUTHORING → authoring.yaml (units, slots/alternatives, keep_original_audio placement, planned_continuity)"]]
+    S2 --> S3["Step 3: Voiceover & Mixdown Arrangement (program) → measure → solve → preview → AGENT centralized review → targeted repair → lock timeline.yaml"]
+    S3 --> S4["Step 4: Formal Render (program) → revisions/rNNNN/delivery: burned-subtitle MP4 + SRT"]
+    S4 --> S5["Step 5: Technical Acceptance & Idempotent Series Commit (program) → task completed"]
 ```
 
 ---
 
-## Pre-Flight Environment Gate (MANDATORY)
+## Environment Gate (MANDATORY)
 
-Before running Step 1–3, always run `scripts/doctor.py`:
+## Command entry points and parameters
+
+Run commands from this skill's directory. Use `python scripts/<script>.py --help` for the authoritative current options; step numbers below are the workflow stages, not necessarily script names.
+
+```powershell
+python scripts/doctor.py --work-root "<series-work-root>"
+python scripts/step1_init.py --input "<episode-file-or-directory>" --start 43 --end 54 --work-root "<series-work-root>" --title "<series-title>" --target-minutes 3 --skip-calibrate
+python scripts/step1_init.py --task "<task.yaml>"
+python scripts/step2_cut.py --task "<task.yaml>"
+python scripts/step2_cut.py --task "<task.yaml>" --content-review "<review.json>"
+python scripts/step4_render.py --task "<task.yaml>"
+python scripts/step5_finalize.py --task "<task.yaml>"
+```
+
+`--input` accepts an original file or directory; `--start` / `--end` select episode numbers for raw input or story outputs, despite older `--help` text mentioning only `--media-dir`. Inspect the discovered source list before analysis. Use the existing series work root and continuity when continuing a series, after checking its active task and actual story position. `--target-minutes` sets the initial task target; keep an existing task's recorded target on resume. `--voice` selects a voice ID or unique prefix; omit it to use the bundled default, or preserve the prior task's explicit selection. `--skip-calibrate` skips Step 1 calibration and does not skip the later formal TTS measurement.
+
+Step 1 generates evidence and a task, not the narration. Write `revisions/rNNNN/authoring.yaml` following the authoring contract before `step2_cut.py`. Its first run can produce the real preview and wait for Agent review; review it, write the four concrete content checks, and pass the review JSON via `--content-review` to lock the timeline. Render and finalize only the locked revision. `--new-revision` is for modifying an already delivered task, not for starting the next episode. `--export-dir` and `--keep-intermediate` are optional finalization arguments; verify choices with `--help`.
+
+Before running any step, always run `scripts/doctor.py`:
 
 ```bash
 python scripts/doctor.py --work-root "<WORK_ROOT>"
@@ -106,66 +128,61 @@ python scripts/doctor.py --work-root "<WORK_ROOT>"
 
 ---
 
-## 3-Step Execution Procedure
+## 5-Step Execution Procedure
 
-### Step 1: Initialize Title-Aligned Task, Analyze Locally & Calibrate Voice
+### Step 1: Series Material Analysis (program)
+Identify the series, episode order and missing material; fingerprint available files; map same-source footage; run ASR, shot/keyframe extraction, dialogue and silence boundaries, hard-subtitle region detection and visual-semantic tagging as needed, keeping evidence sources and confidence. Output: `materials.yaml` (analysis results are cached and reused when fingerprints match).
 
-```bash
-python scripts/step1_init.py \
-  --manifest "<AUTOCUT_STORY_DELIVERY_MANIFEST_JSON>" \
-  --work-root "<WORK_ROOT>" \
-  [--outputs 001,002] \
-  [--target-minutes 3] \
-  [--voice USER_初见玫瑰_参考人声_20261203] \
-  [--genre manju] \
-  [--title "<OVERRIDE_TITLE>"]
-```
+Step 1 hands over evidence, not a story verdict: which episodes and ranges are usable, what transcripts / keyframes / series background already exist, and what is still unconfirmed — list those in `materials.yaml.unknowns` instead of letting "analysis complete" hide an empty `visual_index` or empty character lists. Filling the gaps is Step 2's job.
 
-- Creates `<WORK_ROOT>/<新标题>-解说-<uid8>/` aligned to `series.title` from `delivery_manifest.json`.
-- Emits `task_path` (`autocut_task.json`) and `agent_brief_clips_path` (`agent_brief_clips.json`).
-- Directory input is also supported: `python scripts/step1_init.py --media-dir "<STORY_DIR>" --batch-work "<BATCH_WORK>" --work-root "<WORK_ROOT>" --genre manju --title "<TITLE>"`. It discovers `story_NNN.mp4` and the matching `output_NNN/timeline/timeline_map.json` beneath `BATCH_WORK` or `BATCH_WORK/main_new`. This interface does not accept an arbitrary single MP4 path; a valid matching dialogue timeline is required.
+### Step 2: Cross-Episode Understanding, Full Script, Then Shots (Agent)
+Story first, shots last. The narration text follows the user-locked [narration-prompt.md](./references/narration-prompt.md); the order below is what makes that prompt land.
 
-### Manju: Write the Story Before Shots
+**2A Cross-episode understanding.** Reuse what `series.yaml` already records, then read this task's episodes against the transcripts and keyframes (`shots[].keyframe`). Cover every beat of the material, not only the shots you already like: identity, wordless action, reversals and cross-episode links need a closer look. Record what is still unknown instead of guessing. Missing keyframes can be re-extracted without re-running analysis: `python scripts/restore_keyframes.py --task <task.yaml>`.
 
-1. Read `source_dialogue_index.json` once and inspect relevant frames. Write `story_index.json`, `recap_story_plan.json` and **untimed** `story_script.json`. The latter lists narration and original-dialogue units in story order, each with evidence beat IDs, visual intent and a narrative beat ID. `part_number` identifies a separate coherent recap when the source conflict is too large for one short video.
-2. Measure the narrator text with the approved local voice, **before making `clip_plan.json`**:
+**2B Story choice.** Pick one main line before writing: main perspective, core question, event chain, what to detail / compress / drop, which original lines deserve to be heard, and where this episode stops. Episodes do not get equal time — merge repeated information and skip filler.
 
-   ```bash
-   python scripts/step_story_voice.py --task "<TASK_PATH>"
-   ```
+**2C Full script.** Write the whole narration in order, with original-audio handoffs in place, before any shot work. Two passes: first whether the story holds (people, order, causality, prior context, payoff), then whether it is worth listening to (repeats, dead detail, spoken rhythm, handoffs). Fix problems here, not after voiceover.
 
-   This writes `story_voice_measurement.json`; unchanged text reuses cached audio. It does not encode video.
-3. Use the measured durations to jointly write `visual_audio_board.json`, `clip_plan.json` and `narration.json`. `clip_plan.json.required_evidence.nodes[].id` matches each chosen original-dialogue `story_script.units[].id`; each `narration.json[]` has matching `story_unit_id`, unchanged text and emotion. Give original dialogue its full sentence and separate narrator windows. Adjust the story text and remeasure only when its wording changes.
+**2D Units and shots.** Split the finished script by meaning into `units[]`, each tagged with `beat_id` from `story_outline.beats`. Per unit: say what it advances (`narrative_goal`), choose shots for narrative support, reserve `required: true` for positions whose loss would damage the story, and write `reason` as what the picture proves (a line, a fact, a reaction) — never "narrative shot SH015".
 
-### Step 2: Lock the Joint Timeline Without Rendering
+**2E Handoff.** Save `authoring.yaml` with `story_outline`, `units`, `planned_continuity` and `series_understanding`. `series_understanding` carries this episode's characters (with evidence ranges) and per-episode summaries; the program folds it into `series.yaml` when the review passes, leaving `continuity` to Step 5. `planned_continuity` stays what the audience knows after watching — it is not a copy of the series record.
 
-```bash
-python scripts/step2_cut.py --task "<TASK_PATH>"
-```
+### Step 3: Voiceover & Mixdown Arrangement (program-primary, with one Agent review loop)
+Synthesize or reuse formal voiceover, measure real durations and valid speaking intervals, generate aligned subtitles, solve the shot arrangement (protecting original audio and key visuals, choosing slot alternatives, bounded trim/speed changes), check target duration, coverage and protection windows, and render a low-resolution full preview. When `task.settings.bgm_path` is set, Step 3 resolves it into `timeline.bgm` (path, SHA-256, measured RMS and a normalization factor to −20 dBFS, base gain, ducking envelope) before locking, so the preview already contains the music at an audible level. The Agent reviews story and audio-visual semantics on the preview once, requests targeted per-unit repairs (at most 2 per unit), and the program locks `timeline.yaml`.
 
-- For `manju`, checks that the story was measured before the shot plan; validates narration fit, original-dialogue coverage and story order; snaps clips with existing `cut.py --normalize-only`; then locks the plan without creating `edited_source.mp4`. Ordinary mode retains cut-first behavior. `--render-now` is a legacy/repair override.
+The review checks four things and writes one concrete sentence for each into `content_review.checks` — `cross_episode_causality` (actions still have a cause after cuts and merges, relationship changes read clearly), `information_progress` (no repeated beats, no action-by-action reporting, every paragraph advances), `visual_match` (shots carry what is being said, especially cross-scene summaries and reactions), `outline_payment` (the opening question moves, key original lines stay intact, the ending lands on real plot). A bare `passed` without those notes is rejected by `step2_cut.py`. If the story or causality itself is broken, go back to Step 2 and fix that part — do not patch it with subtitles, mixing or longer shots.
 
-### Ordinary Short-Drama Mode: Existing Cut-First Handoff
+### Step 4: Formal Render (program)
+Verify the locked timeline and all input fingerprints, then render with the same plan (cuts, speed, composition, hard-subtitle handling, mixing, burned subtitles + SRT export) into `revisions/rNNNN/delivery/`, recording artifact identity. The task is marked `rendered`, not completed.
 
-The existing `short_drama` path still writes `clip_plan.json`, runs Step 2 to produce a rough cut, then writes `narration.json` from `agent_brief_narration.json`. This exception does not apply to new `manju` work.
+### Step 5: Technical Acceptance & Series Continuity (program)
+Run the seven-step acceptance below, commit series continuity idempotently, activate the current valid delivery, and only then mark the task `completed`.
 
-### Step 3: Synthesize Voiceover, Stem-Aware BGM/Vocal Remix & Export 8-Track Shotcut MLT
-
-```bash
-python scripts/step3_render.py --task "<TASK_PATH>" [--bgm "<INSTRUMENTAL_BGM_MP3>"] [--delivery-dir "<DELIVERY_DIR>"] [--remix-only] [--skip-shotcut]
-```
-
-- In `manju`, when source stems exist, `step3_render.py` keeps source BGM and plays source vocals only during protected original-dialogue windows. The narrator speaks in separate windows. Ordinary mode retains the configured `0.14` vocal duck mix.
-- If any source lacks separate stems, manju uses the mixed original track: its gain falls to zero during narration (with a short transition), so original music also drops out; outside narration the original mix returns. Optional external BGM can fill that gap. Check the handoffs by listening.
-- Pass `--remix-only` after tweaking `configs/default.yaml` gains or switching `--bgm` to re-mix in seconds without re-running TTS.
-- Optional modules: `--editorial-review` creates a pending human review sheet; fill every check and run `python scripts/editorial_review.py --manifest "<recap_delivery_manifest.json>"` to close it. `--export-jianying` exports an editable draft through the bundled exporter; `--jianying-no-bundle-media` leaves source paths external. Both are off by default and are not required for a finished automatic recap.
+Acceptance also publishes the finished files into a clean folder outside the revision tree: `recap_<series>_<ep1-epN>/<series>_<ep1-epN>_解说.mp4|.srt`, rooted at `paths.delivery_root` (default `<work_root>/output`, `--export-dir` overrides, later revisions get a `_rNNNN` suffix). Only the publishable MP4 and SRT are copied; identical files are reused, a differing file is refused rather than overwritten. After that, `revisions/rNNNN/preview/`, `frames/`, `sources/*/frames/` and `cosyvoice.log` are removed as regenerable by-products (`--keep-intermediate` opts out), so the task tree keeps only audit evidence and the delivery folder stays published-ready.
 
 ### Verification Checklist
 
-Before reporting completion to the user, verify `recap_delivery_manifest.json`:
-1. `video.path` (`<新标题>-解说.mp4`) exists with valid `sha256` and `duration_sec > 0`.
-2. `voice.voice_id` and the task-level baseline `voice.preset == "short_video_stable"` match the chosen voice; verify `reference_sha256` for reference integrity. Check segment emotion metadata and listen to the generated audio for tone, clarity and voice consistency.
-3. `files.audible_source_evidence_json` and `files.final_qc_json` exist.
-   Confirm the task's `portrait_framing.json` has one recorded crop decision per validated clip. A `center_no_face` decision is an explicit fallback, not a claim that a subject was tracked.
-4. `files.shotcut_mlt` (`<新标题>-解说.mlt`) exists (unless `--skip-shotcut`) with all 8 Chinese tracks (`解说画面`, `原片声音`, `解说旁白`, `旁白字幕`, `原声字幕`, `辅助字幕`, `辅助声音`, `备用声音`).
-5. For `manju`, confirm `files.story_script_json` and `files.story_voice_measurement_json` exist, the planned order matches the measured story, and `narration_performance.expressive_segments > 0`. Listen to emotional takes for changed voice color and check original dialogue versus narrator handoffs. Treat `duration_advice` as pacing guidance, not a pass/fail gate.
+Before reporting completion to the user, verify `task.yaml` (per the v2 contract):
+
+1. **`production`** — `revision`, `plan_fingerprint`, `graph_fingerprint`, `mp4` and `srt` paths exist and `status: rendered`; the artifacts live under `revisions/rNNNN/delivery/`. `graph_fingerprint` hashes the shared render graph, so a reuse without re-encoding is only accepted when the graph that produced the file is byte-identical to the current one.
+2. **`qc`** — `status: passed` with all 14 checks passed: `files_complete`, `full_decode`, `audio_video_streams`, `output_spec`, `target_duration`, `narration_coverage`, `audio_placement`, `freeze_recorded`, `bgm_contract`, `subtitle_contract`, `black_frames`, `flash_frames`, `abnormal_silence`, `loudness`. `audio_video_streams` compares the measured video stream, audio stream and container durations (`qc.measurements.stream_alignment.max_gap_sec` ≤ 0.10 s) rather than only checking that both streams exist. `freeze_recorded` verifies that any tail freeze is declared in `timeline.freeze_segments` (`qc.measurements.freeze.freeze_total_sec` ≈ duration − video content end), so the renderer never pads on its own. `bgm_contract` checks that a configured `timeline.bgm` file still exists with the recorded SHA-256, and that its `gain_envelope` is contiguous over the whole duration with every gain > 0 (`qc.measurements.bgm`), so a silent or mismatched music bed cannot pass. The other four are measured, not inferred: black frames from `blackdetect`, abnormal silence from `silencedetect`, loudness from `ebur128`. Flash detection is two-stage: `select=gt(scene,…)` only produces high-difference candidates (normal cuts are candidates), then each candidate is re-decoded and only counted as a flash when one frame differs from both neighbours while those neighbours still match. The SRT must parse, have valid times, and share the same cue-timeline version (same fingerprint) as the burned subtitles. Coverage is recomputed from the identity-verified narration WAVs and their measured speech intervals — never by running VAD on the mixed MP4 track — and must be **strictly greater than 0.70**. Actual duration must be within ±10% of `settings.target_duration_sec`.
+3. **`delivery`** — final `mp4_sha256` / `srt_sha256` recorded, `duration_sec` and `narration_coverage` match the QC results, `status: completed`, and `export` points at the clean folder whose files carry the same hashes.
+4. **`finalization`** — `commit_key` recorded (`<task_id>:rNNNN`), `files_verified: true`, `series_updated: true`; the series entry's `mp4_sha256` must equal `task.delivery.mp4_sha256`, `task.production.mp4_sha256` and the hash of the file on disk. A repeat commit with the same key is idempotent only when that hash still matches; a different artifact means the revision was re-rendered and must be committed as a new revision instead.
+5. **Rendered revisions are immutable** — both Step 3 (`step2_cut.py`) and Step 4 (`step4_render.py`) refuse to touch a revision that is already delivered (`current_revision ≤ last_valid_delivery_revision`). Step 3 only re-reads the locked timeline and returns it read-only (`status: already_delivered`, identical `plan_fingerprint`, no file written, review status untouched); Step 4 refuses because re-encoding would overwrite the delivered file. Re-render in a new revision: `python scripts/step2_cut.py --task <task.yaml> --new-revision` allocates `revisions/rNNNN+1`, copies `authoring.yaml` and the TTS/audio caches, and reopens the series draft. Allocation validates series state and claims the draft inside the series lock before creating any directory, so a rejected or interrupted attempt leaves no partial revision behind and can simply be retried; a half-created directory is cleared and rebuilt on retry.
+6. **Step 5 order** — confirm the acceptance ran in the contract order: fingerprint check → decode/probe final MP4 → coverage recompute → SRT validation → save file SHAs and enter `finalizing` → idempotent series update by `task_id` + `revision` → activate delivery and mark the task `completed`. No content scoring, human listening or listening-quality scoring is part of this step.
+
+---
+
+Detailed rules and contracts (v2 design, authoritative):
+- [Overview, scope & unified rules](./references/design-v2/00-overview.md)
+- [Environment config & production rules](./references/design-v2/01-environment-and-rules.md)
+- [Step 1 `materials.yaml` contract](./references/design-v2/02-materials-contract.md)
+- [Task & series records (`series.yaml` / `task.yaml`)](./references/design-v2/03-task-and-series-contract.md)
+- [Step 2 `authoring.yaml` contract](./references/design-v2/04-authoring-contract.md)
+- [Step 3 `timeline.yaml` contract](./references/design-v2/05-timeline-contract.md)
+- [Formulas & validation](./references/design-v2/06-formulas-and-validation.md)
+- [Repairs, cache, acceptance & continuity commit](./references/design-v2/07-revision-cache-and-finalization.md)
+- [Migration notes from the v1 implementation](./references/design-v2/08-migration-notes.md)
+- Creative writing rules still in force (ending beats, tone base): [manju-mode.md](./references/manju-mode.md)
+- Narration writing prompt (user-locked, Step 2 text only): [narration-prompt.md](./references/narration-prompt.md)
